@@ -300,7 +300,8 @@ autopilot
       const sf = hook('stop_failure.mjs', { cwd: tmp, hook_event_name: 'StopFailure', error: 'rate_limit', session_id: 's1' }, { HW_WORKER: 'builder' });
       expect('stop failure hook records the limit event', sf.code === 0 && readdirSync(path.join(tmp, '.hw', 'events')).length === 1);
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      // On Windows the heartbeat hook's background process can still hold the folder for a moment.
+      try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* the OS clears its temp folder */ }
     }
     console.log(failures ? `\n${failures} check(s) failed.` : '\nAll hook checks passed.');
     process.exit(failures ? 1 : 0);

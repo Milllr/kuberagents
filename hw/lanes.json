@@ -1,0 +1,45 @@
+{
+  "lanes": {
+    "web": {
+      "paths": [
+        "apps/web/**"
+      ]
+    },
+    "api": {
+      "paths": [
+        "apps/api/**"
+      ]
+    },
+    "integrator": {
+      "paths": [
+        "**"
+      ]
+    }
+  },
+  "shared": [
+    "CLAUDE.md",
+    "docs/DECISIONS.md",
+    "docs/notes/**",
+    "scratch/**",
+    "**/package.json",
+    "package-lock.json",
+    "**/requirements.txt",
+    "**/requirements-dev.txt"
+  ],
+  "integratorOnly": [
+    "contracts/**",
+    "hw/**",
+    ".claude/**",
+    ".github/**",
+    "docs/SPEC.md",
+    "docs/ARCHITECTURE.md",
+    "events/**",
+    "docs/EVENT.md",
+    ".env.example",
+    "docs/features.json",
+    "docs/plan.json",
+    "docs/UI.md",
+    "docs/ui/**",
+    "docs/FLOWS.md"
+  ]
+}

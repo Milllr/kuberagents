@@ -1,0 +1,4 @@
+# Gitignored files that hw new copies from the main checkout into every new task worktree.
+# Literal paths only, one per line.
+.env
+.env.local

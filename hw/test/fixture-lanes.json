@@ -1,0 +1,56 @@
+{
+  "lanes": {
+    "web": {
+      "paths": [
+        "apps/web/**"
+      ]
+    },
+    "api": {
+      "paths": [
+        "apps/api/**",
+        "db/**"
+      ]
+    },
+    "ai": {
+      "paths": [
+        "packages/ai/**"
+      ]
+    },
+    "integrator": {
+      "paths": [
+        "**"
+      ]
+    }
+  },
+  "shared": [
+    "CLAUDE.md",
+    "docs/DECISIONS.md",
+    "docs/notes/**",
+    "scratch/**",
+    "**/package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "**/requirements.txt",
+    "**/pyproject.toml",
+    "uv.lock"
+  ],
+  "integratorOnly": [
+    "contracts/**",
+    "hw/**",
+    ".claude/**",
+    ".github/**",
+    "docs/SPEC.md",
+    "docs/ARCHITECTURE.md",
+    "events/**",
+    "docs/EVENT.md",
+    ".env.example",
+    "tsconfig*.json",
+    "turbo.json",
+    "pnpm-workspace.yaml",
+    "docs/features.json",
+    "docs/UI.md",
+    "docs/ui/**",
+    "docs/FLOWS.md"
+  ]
+}

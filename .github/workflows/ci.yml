@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@v5
+        if: hashFiles('**/pyproject.toml', '**/requirements.txt') != ''
+        with:
+          python-version: '3.12'
+
+      - name: Lane ownership
+        if: github.event_name == 'pull_request'
+        run: node hw/hw.mjs lanecheck "origin/${{ github.base_ref }}" "${{ github.head_ref }}"
+
+      - name: Setup
+        run: node hw/hw.mjs run setup
+
+      - name: Check
+        run: node hw/hw.mjs run check

@@ -1,0 +1,26 @@
+{
+  "setup": "",
+  "check": "",
+  "quickCheck": "",
+  "format": "",
+  "dev": "",
+  "devPortBase": 3000,
+  "builder": {
+    "workers": 3,
+    "perLane": 1,
+    "leaseMinutes": 20,
+    "stallGraceMinutes": 5,
+    "maxReviewRounds": 3,
+    "maxAttempts": 4,
+    "auditEvery": 6,
+    "auditMaxIssues": 12,
+    "completeAfterCleanAudits": 2,
+    "pollSeconds": 45,
+    "model": "",
+    "reviewModel": "",
+    "takeover": true,
+    "keepAwake": true,
+    "checkpointMinutes": 10,
+    "idleAuditMinutes": 5
+  }
+}

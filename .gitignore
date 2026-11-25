@@ -1,0 +1,22 @@
+# task worktrees and personal Claude settings
+.claude/worktrees/
+.claude/settings.local.json
+
+# secrets and local env (each worktree gets its own PORT in .env.local)
+.env
+.env.*
+!.env.example
+
+# dependencies and builds
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+
+# scratch space any lane may use
+scratch/
+
+# hw local state: builder state, logs, heartbeats, PR bodies
+.hw/

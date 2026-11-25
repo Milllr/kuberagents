@@ -2,7 +2,7 @@
 
 # kuberagents
 
-A hackathon team system where everyone runs their own Claude sessions in parallel and nobody steps on each other.
+Kubernetes for multiple people working on the same 0 -> 1 project. Large repos can scope features and agents won't generally interfere with each other but when building a 0 -> 1 full project, it's hard to have them not overlap domain. That's what kuberagents solves. Specialized for ad hoc, fast builds or hackathons.
 
 <img src=".github/readme/kuberagents.svg" width="100%" alt="spec, plan, then build: teammates and Claude workers each stay in their own lane and everything lands on main through one merge queue">
 

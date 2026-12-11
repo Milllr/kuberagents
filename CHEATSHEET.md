@@ -4,8 +4,8 @@
 
 ## The three phases
 
-1. **Spec:** everyone at one screen, `/spec <idea>`. Brainstorm the whole app until the mockups and features look right.
-2. **Plan:** `/plan`, approve the task graph, then `node hw phase build`.
+1. **Grill:** everyone at one screen, `/spec <idea>`. Answer every round until nothing is left to guess, then check the mockups and features. `node hw phase plan` refuses while a question is open.
+2. **Plan:** `/plan`, approve the task graph, then `node hw phase build` (it refuses while a feature has no task).
 3. **Build:** `node hw build` on the laptop that stays plugged in. Everyone else runs `node hw next`.
 
 ## Working a task
@@ -35,6 +35,7 @@ From a phone: add or remove `builder:paused` or `builder:stop` on the pinned `hw
 | Brief says contracts changed | `/sync` |
 | Queue kicked your PR back | Same session: `/sync`, fix, `/ship` |
 | Need a file outside your lane | Stop and say so; or `/contract` for a shape |
+| The plan does not answer a question | Do not guess: `/grill-me <the question>` with whoever owns it |
 | Claude made a mistake you corrected | Make it a check: a ban in hw/config.json `rules.bans` or a test. If it cannot be checked, one line under Gotchas in CLAUDE.md |
 
 ## Useful commands

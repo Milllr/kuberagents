@@ -6,11 +6,19 @@ It holds no application code: only the shared brain, guard rails and workflow sc
 
 ## How a project runs
 
-**1. Spec (whole team, one screen).** `/spec <idea>` interviews the team about everything: end goals, users, every feature, every screen, the flows and the demo. It writes docs/SPEC.md, docs/features.json (each feature with acceptance steps and the unit tests that prove it), docs/UI.md with a static HTML mockup per screen in docs/ui/, docs/FLOWS.md and docs/ARCHITECTURE.md. It also proposes the lanes, the commands and the banned patterns for the stack. You iterate until everyone agrees.
+**1. The grill (whole team, one screen).** `/spec <idea>` starts by grilling the team: Claude maps every decision the app needs as a tree and asks it in rounds, each question with its recommended answer, until every decision is made or assigned to someone. Then it writes docs/SPEC.md, docs/features.json (each feature with acceptance steps and the unit tests that prove it), docs/UI.md with a static HTML mockup per screen in docs/ui/, docs/FLOWS.md and docs/ARCHITECTURE.md, and proposes the lanes, the commands and the banned patterns for the stack. `node hw phase plan` will not move on while the spec has an open question or a feature has no acceptance steps or tests.
 
-**2. Plan.** `/plan` writes the contracts (routes, shapes, schema, mocks) and breaks every feature into hour sized tasks inside one lane each, ordered skeleton first, then the demo path, then the rest, then polish. `node hw plan apply` checks the whole plan, then turns it into GitHub issues with dependencies.
+**2. Plan.** `/plan` writes the contracts (routes, shapes, schema, mocks) and breaks every feature into hour sized tasks inside one lane each, ordered skeleton first, then the demo path, then the rest, then polish. `node hw plan apply` checks the whole plan, then turns it into GitHub issues with dependencies. `node hw phase build` will not start the build while a feature has no task.
 
 **3. Build.** `node hw build` on one laptop starts the builder. It runs up to N Claude workers at once, each in its own worktree on its own issue: build with unit tests, a fresh reviewer, fixes, then ship through the merge queue. Teammates join whenever they like with `node hw next`. When the board runs empty, an auditor compares the app with the plan and files whatever is missing or rough. The builder stops when every feature is done and two audits in a row find nothing left.
+
+## Why the grill comes first
+
+A big codebase answers most questions by itself: there is code to read and a pattern to copy. A 0 to 1 project has none of that, so the plan in the team's heads is the only source of truth, and an agent that hits a gap fills it with a guess. Ten agents make ten different guesses, and the team finds out at merge time.
+
+The grill is adapted from Matt Pocock's [grill-me](https://github.com/mattpocock/skills). Claude interviews the team relentlessly, one round of questions at a time, and walks every branch of the decision tree until nothing is left to guess. It looks facts up itself and only asks the team for decisions. Every decision lands in docs/DECISIONS.md the moment it is made. Anything nobody can answer yet goes under "Decided later" in the spec with who decides it, by when, and the default.
+
+The gates make it stick: the plan cannot start with an open question, and the build cannot start while a feature has no task. Run `/grill-me` again before any big feature or change of direction. Agents that hit a question the plan does not answer stop and ask instead of guessing; the builder, which nobody is watching, picks what fits the spec and lists it under "Decisions to confirm" in its pull request.
 
 ## Code rules
 
@@ -74,7 +82,7 @@ Inside a clone: `node hw setup` checks all of this, `node hw selftest` checks th
 | `selftest`, `simulate` | The kit's own checks, and the full builder loop against a fake GitHub and a fake Claude |
 | `init <owner>/<repo>` | Creates the team repo from this template, sets merges, labels, the main ruleset with the merge queue, and the control issue |
 | `adopt` | Does the same setup for the repo you are in |
-| `phase [spec, plan, build, done]` | Shows or sets the project phase |
+| `phase [spec, plan, build, done] [--force]` | Shows or sets the project phase; plan waits for a finished grill, build for a task on every feature |
 | `plan apply <file>` | Checks the plan, then creates the tasks as issues in dependency order (used by /plan) |
 | `build [status] [--once] [--force]` | Runs the builder until the project is complete; `status` shows what it is doing |
 | `pause [--now]`, `resume` | Pause or stop the builder, then resume it, from any laptop |
@@ -93,7 +101,8 @@ Inside a clone: `node hw setup` checks all of this, `node hw selftest` checks th
 
 | Name | When | What it does |
 | --- | --- | --- |
-| `/spec <idea>` | Phase 1 | Brainstorms the whole app with the team and writes the full plan |
+| `/spec <idea>` | Phase 1 | Grills the whole team until nothing is left to guess, then writes the full plan |
+| `/grill-me [topic]` | Before any big decision | The grill on its own: rounds of questions with recommended answers until every branch is settled |
 | `/plan` | Phase 2 | Writes the contracts and the task graph, then `node hw plan apply` |
 | `/ship [hold]` | A human finishing a task | Lint, check, review, then `node hw ship` |
 | `/sync` | Contracts changed, or a pull request was kicked back | Rebase on main with safe conflict rules |
@@ -110,7 +119,7 @@ Inside a clone: `node hw setup` checks all of this, `node hw selftest` checks th
 
 **The day before.** Write events/<event>.md from docs/EVENT.md. Dry run: `node hw init <org>/dryrun`, clone it, run `node hw simulate`, create one issue labelled `lane:web`, `node hw new <n>`, make a one line change, `/ship`, and watch the queue merge it. Delete the dry run repo. Everyone installs the requirements and runs `node hw setup`.
 
-**When hacking starts.** `node hw init <org>/<name>`, clone, invite teammates, copy the event file to docs/EVENT.md, create issue 1 "Spec and plan" labelled `lane:integrator`, `node hw new 1`, then `/spec <idea>` and `/plan` in that session. When the plan is applied, run `node hw phase build` and `node hw build` on the laptop that stays plugged in. Everyone else runs `node hw next`.
+**When hacking starts.** `node hw init <org>/<name>`, clone, invite teammates, copy the event file to docs/EVENT.md, create issue 1 "Spec and plan" labelled `lane:integrator`, `node hw new 1`, then `/spec <idea>` with everyone at one screen for the grill, and `/plan` in that session. When the plan is applied, run `node hw phase build` and `node hw build` on the laptop that stays plugged in. Everyone else runs `node hw next`.
 
 ## Builder settings (hw/config.json, `builder`)
 

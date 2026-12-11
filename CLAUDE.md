@@ -22,6 +22,7 @@ You are one of several Claude sessions working in parallel for a team of humans.
 * A decision other lanes need to know goes in docs/DECISIONS.md as one line: `* time, decision, why, lane`.
 * Stuck after two attempts on the same problem: run /handoff and stop. A fresh session with a better prompt beats a long one full of failed tries.
 * The full plan lives in docs/features.json (acceptance steps and tests per feature), docs/UI.md with the mockups in docs/ui/, docs/FLOWS.md and contracts/. Read the parts your issue references; build to them, do not reinterpret them.
+* Every line of the plan came out of a grill with the team. If your task raises a question the plan does not answer, do not guess: stop and ask your human, who can settle it with /grill-me.
 * An autonomous builder works the same board as the humans. Never edit an issue labelled `builder` unless your human took it back. If your human is stopping or out of usage, `node hw release <issue>` hands the work to the builder.
 * The live demo in docs/SPEC.md decides every tradeoff. Demo path issues come first.
 

@@ -4,6 +4,7 @@ import { EXIT, fail, usage } from '../core/errors.mjs';
 import { readJSON, writeJSONAtomic } from '../core/files.mjs';
 import { GitHub } from '../core/github.mjs';
 import { laneNames, loadLanes } from '../core/lanes.mjs';
+import { loadFeatures } from '../core/spec.mjs';
 import { STATUS, plannedIssueBody } from '../core/tasks.mjs';
 import { mainRoot, ok, say } from './output.mjs';
 
@@ -22,10 +23,11 @@ function dependencyOrder(tasks, alreadyCreated) {
   return ordered;
 }
 
-function validate(tasks, lanes, created) {
+function validate(tasks, lanes, created, features) {
   const problems = [];
   const ids = new Set();
   const known = new Set([...tasks.map((task) => task.id), ...Object.keys(created)]);
+  const featureIds = features ? new Set(features.map((feature) => feature.id)) : null;
   for (const [index, task] of tasks.entries()) {
     const name = task.id ?? `task ${index + 1}`;
     if (!task.id) problems.push(`${name} has no id`);
@@ -33,6 +35,7 @@ function validate(tasks, lanes, created) {
     ids.add(task.id);
     if (!task.title) problems.push(`${name} has no title`);
     if (!lanes.includes(task.lane)) problems.push(`${name} has unknown lane "${task.lane}" (lanes: ${lanes.join(', ')})`);
+    if (task.feature && featureIds && !featureIds.has(task.feature)) problems.push(`${name} names feature ${task.feature}, which is not in docs/features.json`);
     for (const dependency of task.depends ?? []) {
       if (!known.has(dependency) && !/^\d+$/.test(String(dependency))) problems.push(`${name} depends on "${dependency}", which is not a task in the plan or an issue number`);
     }
@@ -53,7 +56,7 @@ export const plan = {
     if (!Array.isArray(tasks)) fail('the plan must be {"tasks": [...]}');
     const mapFile = path.join(root, '.hw', 'plan-map.json');
     const created = readJSON(mapFile, {});
-    validate(tasks, laneNames(loadLanes(root)), created);
+    validate(tasks, laneNames(loadLanes(root)), created, loadFeatures(root));
     const github = new GitHub({ cwd: root });
     const ordered = dependencyOrder(tasks, new Set(Object.keys(created)));
     for (const task of ordered) {

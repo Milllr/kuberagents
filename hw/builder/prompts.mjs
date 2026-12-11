@@ -15,7 +15,7 @@ function numbered(findings) {
 
 export function buildPrompt(task, base) {
   return [
-    `You are an autonomous builder on issue #${task.issue} ("${task.title}") in lane ${task.lane}. No human will answer questions while you work: make sensible decisions, write any decision other lanes need into docs/DECISIONS.md as one line, and keep going until the issue is done properly.`,
+    `You are an autonomous builder on issue #${task.issue} ("${task.title}") in lane ${task.lane}. No human will answer questions while you work. The plan came out of a grill with the team, so build exactly what it says. Implementation choices are yours. If the plan leaves a product question open (what a user sees or can do), pick what fits docs/SPEC.md and the demo best, write it to docs/DECISIONS.md as one line, and list it under "Decisions to confirm" in .hw/pr-body.md so a person sees it. Keep going until the issue is done properly.`,
     `Start by reading the issue and every comment: gh issue view ${task.issue} --comments. Then read the parts of docs/features.json, docs/UI.md, docs/ui/, docs/FLOWS.md and contracts/ that this issue references. Run node hw run setup if dependencies are missing.`,
     task.takeover
       ? `Someone started this issue and stopped. Their branch is checked out here. Read git log, git diff origin/${base}...HEAD and any handoff note on the issue, and continue their work instead of starting over.`

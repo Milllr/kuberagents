@@ -9,7 +9,7 @@ const PHP_REGION = /<\?(?:php\b|=)?([\s\S]*?)(?:\?>|$(?![\s\S]))/g;
 const GENERATED_MARKER = /^(?:\/\/|\/\*|\*|#|--|<!--|;).*(?:@generated\b|\bDO NOT EDIT\b)/;
 
 const SYNTAX = {
-  js: { line: ['//'], lineAfter: /[^:]/, block: [['/*', '*/']], quotes: ['"', "'"], templates: true, regex: true },
+  js: { line: ['//'], lineAfter: /[^:>]/, block: [['/*', '*/']], quotes: ['"', "'"], templates: true, regex: true },
   c: { ...C_FAMILY, cppRaw: true },
   java: { ...C_FAMILY, multiline: ['"""'] },
   csharp: { ...C_FAMILY, multiline: ['"""'], verbatim: true },

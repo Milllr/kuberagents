@@ -1,15 +1,20 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { defaultBranch } from '../../hw/core/git.mjs';
 import { denyTool, runHook } from '../../hw/core/hook.mjs';
 import { Workspace } from '../../hw/core/workspace.mjs';
 
 const OPERATORS = ['&&', '||', ';', '|', '&', '(', ')', '\n'];
-const OPTIONS_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+const OPTIONS_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env']);
 const COMMIT_VALUE_LETTERS = 'mFCct';
+const COMMIT_OPTIONAL_VALUE_LETTERS = 'uS';
 const HEREDOC = /(?<!<)<<(?!<)-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
 const SUBSTITUTION_TEXT = /\$\([^()]*\)|`[^`]*`/g;
 const SHELL = /^(?:.*[\\/])?(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd)(?:\.exe)?$/i;
 const SHELL_COMMAND_FLAG = /^(?:-[A-Za-z]*c|-command|\/c)$/i;
+const NODE = /^(?:.*[\\/])?node(?:\.exe)?$/i;
+const HW = /(?:^|[\\/])hw(?:\.mjs|\.sh|\.cmd)?$/i;
 const DIRECTORY_CHANGES = new Set(['cd', 'pushd', 'Set-Location', 'sl']);
 const HOOK_SKIPPING_ENV = /^(?:HUSKY=0|LEFTHOOK=0|SKIP=|GIT_CONFIG_PARAMETERS=|GIT_CONFIG_COUNT=)/;
 const EVERYTHING = new Set(['.', './', ':/', ':/:', '*', ':(top)']);
@@ -23,18 +28,23 @@ const BASH = { escape: '\\', doubleQuoteEscapes: '$`"\\\n', substitution: /\$\((
 const POWERSHELL = { escape: '`', doubleQuoteEscapes: null, substitution: /\$\(([^()]*)\)/, continuation: /`\r?\n/g };
 const CMD = { escape: '^', doubleQuoteEscapes: '', substitution: /(?!)/, continuation: /\^\r?\n/g };
 
+function feedsShell(line) {
+  return line.replace(HEREDOC, ' ').split(/[\s|&;()]+/).some((word) => SHELL.test(word.replace(/^["']|["']$/g, '')));
+}
+
 function withoutHeredocBodies(command) {
   const kept = [];
   let body = null;
   for (const line of command.split('\n')) {
     if (body) {
       if (line.trim() === body.terminator) body = null;
+      else if (body.runs) kept.push(line);
       else if (body.expands) kept.push(...(line.match(SUBSTITUTION_TEXT) ?? []));
       continue;
     }
-    kept.push(line);
     const opener = HEREDOC.exec(line);
-    body = opener ? { terminator: opener[2], expands: !opener[1] } : null;
+    kept.push(opener ? line.replace(HEREDOC, ' ') : line);
+    body = opener ? { terminator: opener[2], expands: !opener[1], runs: feedsShell(line) } : null;
   }
   return kept.join('\n');
 }
@@ -62,7 +72,7 @@ function segments(command, dialect) {
   };
   const endSegment = () => {
     endWord();
-    if (words.length) found.push(words);
+    if (words.length) found.push({ words });
     words = [];
   };
   for (let index = 0; index < command.length; index++) {
@@ -81,12 +91,16 @@ function segments(command, dialect) {
     } else if (character === "'" || character === '"') {
       quote = character;
       inWord = true;
+    } else if (character === '#' && !inWord && dialect !== CMD) {
+      const lineEnd = command.indexOf('\n', index);
+      index = (lineEnd === -1 ? command.length : lineEnd) - 1;
     } else if (character !== '\n' && /\s/.test(character)) {
       endWord();
     } else {
       const operator = OPERATORS.find((candidate) => command.startsWith(candidate, index));
       if (operator) {
         endSegment();
+        if (operator === '(' || operator === ')') found.push({ scope: operator });
         index += operator.length - 1;
       } else {
         word += character;
@@ -157,6 +171,7 @@ function commitSkipsHooks(args) {
     if (!cluster) continue;
     for (const [position, letter] of [...cluster].entries()) {
       if (letter === 'n') return true;
+      if (COMMIT_OPTIONAL_VALUE_LETTERS.includes(letter)) break;
       if (COMMIT_VALUE_LETTERS.includes(letter)) {
         if (position === cluster.length - 1) index += 1;
         break;
@@ -207,7 +222,13 @@ function ghRuling(gh) {
   return null;
 }
 
+function removesTaskWorktree(words) {
+  const at = words.findIndex((word, index) => HW.test(word) && (/\.(?:sh|cmd)$/i.test(word) || NODE.test(words[index - 1] ?? '')));
+  return at !== -1 && words[at + 1] === 'done';
+}
+
 function ruling(words, target) {
+  if (removesTaskWorktree(words)) return 'Worktrees are removed by humans with node hw done';
   const gh = invocation(words, 'gh');
   const ghReason = gh ? ghRuling(gh) : null;
   if (ghReason) return ghReason;
@@ -245,10 +266,25 @@ function ruling(words, target) {
   }
 }
 
+function knownDirectory(from, target) {
+  if (!target || /[$`*?]/.test(target)) return null;
+  const expanded = target === '~' || target.startsWith('~/') ? path.join(os.homedir(), target.slice(1)) : target;
+  const directory = path.resolve(from, expanded);
+  try {
+    return fs.statSync(directory).isDirectory() ? directory : null;
+  } catch {
+    return null;
+  }
+}
+
 function targetDirectory(words, cwd) {
-  const git = invocation(words, 'git');
-  const at = git ? git.indexOf('-C') : -1;
-  return at === -1 || !git[at + 1] ? cwd : path.resolve(cwd, git[at + 1]);
+  const git = gitCommand(words);
+  let directory = cwd;
+  for (let index = 0; git && index < git.globals.length; index++) {
+    if (git.globals[index] !== '-C') continue;
+    directory = knownDirectory(directory, git.globals[index + 1]) ?? directory;
+  }
+  return directory;
 }
 
 function targets() {
@@ -268,20 +304,30 @@ function targets() {
 }
 
 function rulingFor(command, dialect, place, depth = 0) {
-  if (depth > MAX_DEPTH || !/\b(git|gh)\b/i.test(command)) return null;
+  if (depth > MAX_DEPTH || !/\b(git|gh|hw)\b/i.test(command)) return null;
   const joined = (dialect === BASH ? withoutHeredocBodies(command) : command).replace(dialect.continuation, ' ');
   const { rest, inner } = substitutions(joined, dialect);
   for (const nested of inner) {
-    const reason = rulingFor(nested, dialect, place, depth + 1);
+    const reason = rulingFor(nested, dialect, { ...place }, depth + 1);
     if (reason) return reason;
   }
-  for (const words of segments(rest, dialect)) {
+  const outer = [];
+  for (const segment of segments(rest, dialect)) {
+    if (segment.scope === '(') {
+      outer.push(place.cwd);
+      continue;
+    }
+    if (segment.scope === ')') {
+      place.cwd = outer.pop() ?? place.cwd;
+      continue;
+    }
+    const { words } = segment;
     if (DIRECTORY_CHANGES.has(words[0])) {
-      if (words[1]) place.cwd = path.resolve(place.cwd, words[1]);
+      place.cwd = knownDirectory(place.cwd, words[1]) ?? place.cwd;
       continue;
     }
     for (const nested of nestedCommands(words, dialect)) {
-      const reason = rulingFor(nested.command, nested.dialect, place, depth + 1);
+      const reason = rulingFor(nested.command, nested.dialect, { ...place }, depth + 1);
       if (reason) return reason;
     }
     const reason = ruling(words, place.target(targetDirectory(words, place.cwd)));

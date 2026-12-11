@@ -6,7 +6,7 @@ import { MINIMUM_CLAUDE_VERSION, claudeVersion, locateClaude } from '../core/cla
 import { configProblems, loadConfig } from '../core/config.mjs';
 import { EXIT, HwError } from '../core/errors.mjs';
 import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/files.mjs';
-import { baseRef, checkpoint, defaultBranch, fastForwardDefault, fetchOrigin, git, mainCheckout } from '../core/git.mjs';
+import { baseRef, checkpoint, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
 import { laneNames, loadLanes } from '../core/lanes.mjs';
 import { pidAlive, run, versionAtLeast } from '../core/proc.mjs';
@@ -108,8 +108,8 @@ export class Builder {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const holder = readJSON(file, null);
-      if (!this.options.force && holder && holder.pid !== process.pid && pidAlive(holder.pid, holder.at)) {
-        throw new HwError(`the builder looks like it is already running on this machine (pid ${holder.pid}, from ${path.relative(this.root, file)}). If it is not, run node hw build --force.`);
+      if (holder && holder.pid !== process.pid && pidAlive(holder.pid, holder.at)) {
+        throw new HwError(`the builder looks like it is already running on this machine (pid ${holder.pid}). If it is not, delete ${path.relative(this.root, file)} and run node hw build again.`);
       }
       writeJSONAtomic(file, JSON.parse(claim));
     }
@@ -201,17 +201,17 @@ export class Builder {
   }
 
   advance(task, result) {
-    if (task.stage === 'cifix' && this.head(task) === task.ciHead) {
-      const rerun = this.github.rerunFailed(task.branch, task.ciSha);
-      log(`${task.key}: the CI fix changed nothing, so the failed checks run again${rerun.ok ? '' : ` (rerun failed: ${rerun.err.split('\n')[0]})`}`);
-      task.stage = 'merging';
-      return this.save();
-    }
     const blockedNote = path.join(task.worktree, '.hw', 'blocked.md');
     if (WORK_STAGES.has(task.stage) && fs.existsSync(blockedNote)) {
       const why = readText(blockedNote).slice(0, 1500);
       fs.rmSync(blockedNote, { force: true });
       return this.block(task, `the worker could not finish:\n\n${why}`);
+    }
+    if (task.stage === 'cifix' && this.head(task) === task.ciHead && !hasChanges(task.worktree)) {
+      const rerun = this.github.rerunFailed(task.branch, task.ciSha);
+      log(`${task.key}: the CI fix changed nothing, so the failed checks run again${rerun.ok ? '' : ` (rerun failed: ${rerun.err.split('\n')[0]})`}`);
+      task.stage = 'merging';
+      return this.save();
     }
     if (task.stage === 'review') return this.handleVerdict(task, result.structured_output);
     if (task.stage === 'conflict' || task.stage === 'cifix') {
@@ -258,9 +258,8 @@ export class Builder {
       return this.launch(task, prompts.checkFailedPrompt(tail(120)), { resume: true });
     }
     if (shipped.code === EXIT.conflict) {
-      log(`${task.key}: the rebase on main hit a conflict`);
-      task.stage = 'conflict';
-      return this.launch(task, prompts.conflictPrompt(tail(40), this.base()), { resume: true });
+      log(`${task.key}: the rebase before shipping hit a conflict`);
+      return this.mergeRound(task, 'conflict', prompts.conflictPrompt(tail(40), this.base()));
     }
     task.stage = 'ship';
     return this.retryLater(task, `ship failed: ${tail(5).replace(/\s+/g, ' ').trim() || `exit ${shipped.code}`}`);
@@ -370,6 +369,7 @@ export class Builder {
       return false;
     }
     Object.assign(task, { worktree: worktree.path, branch: worktree.branch });
+    fs.rmSync(path.join(worktree.path, '.hw', 'blocked.md'), { force: true });
     this.state.tasks[task.key] = task;
     this.launch(task, prompts.buildPrompt(task, this.base()));
     return true;

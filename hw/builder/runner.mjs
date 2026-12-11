@@ -6,14 +6,24 @@ const BEAT_MS = 15_000;
 const [aliveFile, logFile, request] = process.argv.slice(2);
 const { file, args } = JSON.parse(request);
 
-const beat = () => fs.writeFileSync(aliveFile, String(Date.now()));
+const beat = () => {
+  try {
+    fs.writeFileSync(aliveFile, String(Date.now()));
+    return true;
+  } catch {
+    return false;
+  }
+};
 beat();
 const timer = setInterval(beat, BEAT_MS);
 
 const finish = (code) => {
   clearInterval(timer);
-  fs.rmSync(aliveFile, { force: true });
-  process.exit(code ?? 1);
+  try {
+    fs.rmSync(aliveFile, { force: true, recursive: true, maxRetries: 5, retryDelay: 200 });
+  } finally {
+    process.exit(code ?? 1);
+  }
 };
 
 const output = fs.openSync(logFile, 'a');

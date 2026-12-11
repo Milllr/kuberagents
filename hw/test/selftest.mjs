@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Builder } from '../builder/builder.mjs';
 import { summarizeRun, workerAlive } from '../builder/worker.mjs';
 import { COMMANDS } from '../cli/commands.mjs';
 import { findComments, isDirective, isGenerated, languageOf } from '../core/comments.mjs';
@@ -123,6 +124,7 @@ function commentScanner(expect) {
     ['PHP only inside its tags, HTML comments outside', 'a.php', '<h1>Item #1</h1>\n<?php echo $x; // note\n?>\n<p>#2</p>\n<!-- html -->', [2, 5]],
     ['Ruby regex literals are not comments', 'a.rb', 'x = line =~ /^#/ # real\ny = s.split(/#{sep}/)', [1]],
     ['C++ raw strings are not comments', 'a.cpp', 'auto j = R"({"url": "https://x"})"; // real', [1]],
+    ['JSX text that starts with // is not a comment', 'a.tsx', 'const A = () => <span>//</span>;', []],
   ];
   const opener = /^(\/\/|\/\*|#|--|<!--|<#|\{\/\*|=begin)/;
   for (const [label, file, source, lines] of cases) {
@@ -200,6 +202,81 @@ function githubForks(expect, folder) {
       else process.env[key] = value;
     }
   }
+}
+
+function shipping(expect, folder) {
+  const place = path.join(folder, 'ship');
+  fs.mkdirSync(place);
+  const { repo, git } = makeRepository(place);
+  const gitIn = (cwd, args) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+  const revision = (ref) => execFileSync('git', ['rev-parse', ref], { cwd: repo, encoding: 'utf8' }).trim();
+  const ship = () => spawnSync(process.execPath, [path.join(repo, 'hw', 'hw.mjs'), 'ship', '--skip-check'], { cwd: repo, encoding: 'utf8', env: { ...process.env, HW_GH: path.join(KIT, 'hw', 'test', 'noop.mjs') } });
+  const shared = path.join('apps', 'web', 'shared.ts');
+  git(['checkout', '-q', '-b', 'web/5_shared']);
+  fs.writeFileSync(path.join(repo, shared), 'export const owner = "branch";\n');
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'feat(web): shared (#5)']);
+  git(['push', '-q', '-u', 'origin', 'web/5_shared']);
+  const other = path.join(place, 'other');
+  execFileSync('git', ['clone', '-q', path.join(place, 'origin.git'), other], { stdio: 'ignore' });
+  gitIn(other, ['config', 'user.email', 'teammate@example.com']);
+  gitIn(other, ['config', 'user.name', 'teammate']);
+  fs.writeFileSync(path.join(other, shared), 'export const owner = "main";\n');
+  gitIn(other, ['add', '-A']);
+  gitIn(other, ['commit', '-q', '-m', 'feat(web): main takes it']);
+  gitIn(other, ['push', '-q', 'origin', 'main']);
+  git(['fetch', '-q', 'origin']);
+  spawnSync('git', ['rebase', 'origin/main'], { cwd: repo, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, shared), 'export const owner = "both";\n');
+  git(['add', shared]);
+  git(['-c', 'core.editor=true', 'rebase', '--continue']);
+  const rebased = ship();
+  expect('ship: after a rebase on main it pushes the rebased branch, not main replayed onto the old push', rebased.status === 0 && !rebased.stdout.includes('CONFLICT') && revision('origin/web/5_shared') === revision('HEAD'));
+  gitIn(other, ['fetch', '-q', 'origin']);
+  gitIn(other, ['checkout', '-q', '-b', 'web/5_shared', 'origin/web/5_shared']);
+  fs.writeFileSync(path.join(other, 'apps', 'web', 'teammate.ts'), 'export const teammate = 1;\n');
+  gitIn(other, ['add', '-A']);
+  gitIn(other, ['commit', '-q', '-m', 'feat(web): teammate (#5)']);
+  gitIn(other, ['push', '-q', 'origin', 'web/5_shared']);
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'mine.ts'), 'export const mine = 1;\n');
+  git(['add', '-A']);
+  git(['commit', '-q', '-m', 'feat(web): mine (#5)']);
+  const joined = ship();
+  const pushedFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'origin/web/5_shared'], { cwd: repo, encoding: 'utf8' });
+  expect('ship: work a teammate pushed to the same branch is kept, not overwritten', joined.status === 0 && pushedFiles.includes('apps/web/teammate.ts') && pushedFiles.includes('apps/web/mine.ts'));
+}
+
+function builderSteps(expect, folder) {
+  const place = path.join(folder, 'steps');
+  fs.mkdirSync(place);
+  const { repo } = makeRepository(place);
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const steps = [];
+  const stub = {
+    head: () => head,
+    github: { rerunFailed: () => steps.push('rerun') && { ok: true, err: '' } },
+    block: (task, why) => steps.push(`block: ${why}`),
+    save: () => steps.push('save'),
+    ship: () => steps.push('ship'),
+  };
+  const advance = () => {
+    steps.length = 0;
+    const print = console.log;
+    console.log = () => {};
+    try {
+      Builder.prototype.advance.call(stub, { key: 'web_5', stage: 'cifix', worktree: repo, branch: 'web/5_x', ciHead: head, ciSha: 'abc' }, {});
+    } finally {
+      console.log = print;
+    }
+    return steps.join(' | ');
+  };
+  expect('builder: a CI fix that changed nothing reruns the failed checks', advance() === 'rerun | save');
+  const note = path.join(repo, '.hw', 'blocked.md');
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  fs.writeFileSync(note, 'CI needs a secret nobody has added yet.');
+  expect('builder: a blocked note from a CI fix parks the issue instead of rerunning', advance().startsWith('block: ') && steps[0].includes('needs a secret') && !fs.existsSync(note));
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'fix.ts'), 'export const fixed = 1;\n');
+  expect('builder: a CI fix left uncommitted is shipped, not rerun', advance() === 'ship');
 }
 
 function launching(expect) {
@@ -344,6 +421,10 @@ function hooks(expect, folder) {
     'git clean -nd',
     'git config --get core.hooksPath',
     "cat <<'EOF' > notes.md\ngit push --force\nEOF",
+    'git commit -uno -m x',
+    "git status # it's only a comment",
+    `(cd "${forward(mainCopy)}" && git log -1); git commit -m "feat(web): x (#12)"`,
+    'node hw release 12',
     'npm test',
   ];
   for (const command of allowed) expect(`git guard allows: ${JSON.stringify(command)}`, !hook('git_guard.mjs', bash(command)).denied);
@@ -386,12 +467,24 @@ function hooks(expect, folder) {
     '"C:\\Program Files\\Git\\cmd\\git.exe" push --force',
     `git -C "${forward(mainCopy)}" commit -m x`,
     `cd "${forward(mainCopy)}" && git commit -m x`,
+    `cd "${forward(mainCopy)}" && git commit -C HEAD`,
+    "# Don't forget\ngit push --force origin HEAD",
+    "git status # it's fine\ngit push -f",
+    "bash <<'EOF'\ngit push --force origin HEAD\nEOF",
+    "cat <<'EOF' | bash\ngit clean -fdx\nEOF",
+    "bash -c \"$(cat <<'EOF'\ngit push --force origin HEAD\nEOF\n)\"",
+    'HOOKS=/dev/null git --config-env core.hooksPath=HOOKS commit -m x',
+    'node hw done 12 --force',
+    './hw.sh done 12',
   ];
   for (const command of blocked) expect(`git guard blocks: ${JSON.stringify(command)}`, hook('git_guard.mjs', bash(command)).denied);
   const powershell = (command) => ({ tool_name: 'PowerShell', cwd: repo, tool_input: { command } });
   const shells = !hook('git_guard.mjs', powershell('git commit -m "fix C:\\code\\app (#12)"')).denied
     && ['git push `\n  --force origin HEAD', '& "C:\\Program Files\\Git\\cmd\\git.exe" push --force', 'pwsh -Command "git reset --hard"'].every((command) => hook('git_guard.mjs', powershell(command)).denied);
   expect('git guard reads PowerShell: backslash paths, backtick line breaks, the call operator and pwsh -Command', shells);
+  expect('git guard reads PowerShell comments and stops node hw done there too', hook('git_guard.mjs', powershell("# it's fine\ngit push -f")).denied && hook('git_guard.mjs', powershell('node hw done 12 --force')).denied);
+  const fromMain = (command) => hook('git_guard.mjs', { tool_name: 'Bash', cwd: mainCopy, tool_input: { command } }).denied;
+  expect('git guard keeps checking the current folder when a cd target is unknown', fromMain('cd "$(git rev-parse --show-toplevel)" && git commit -m x') && fromMain('cd $PWD && git push -u origin HEAD'));
 
   const brief = hook('session_brief.mjs', { cwd: repo, hook_event_name: 'SessionStart' });
   expect('session brief: names the lane and the code rules', brief.code === 0 && brief.out.includes('Lane: web') && brief.out.includes('write no comments'));
@@ -489,7 +582,7 @@ async function removeWhenUnlocked(folder) {
   }
 }
 
-const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, hooks, kitHygiene];
+const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, shipping, builderSteps, hooks, kitHygiene];
 
 export async function runSelftest() {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-selftest-'));

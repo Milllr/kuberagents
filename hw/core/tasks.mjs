@@ -111,7 +111,7 @@ export function issueMeta(issue) {
     number: issue.number,
     title: issue.title,
     labels,
-    lane: block.lane || (laneLabel ? laneLabel.slice('lane:'.length) : ''),
+    lane: laneLabel ? laneLabel.slice('lane:'.length) : '',
     priority: block.priority,
     depends: block.depends.filter((number) => number !== issue.number),
     paths: block.paths,

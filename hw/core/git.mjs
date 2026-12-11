@@ -3,9 +3,10 @@ import path from 'node:path';
 import { run } from './proc.mjs';
 
 const IN_PROGRESS_MARKERS = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock'];
+const SECRET_LIKE = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.(pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|[^/]*(credential|secret|service[-_]?account)[^/]*\.(json|ya?ml|txt|ini|cfg|toml))$/i;
 
-export function git(args, { cwd, timeout } = {}) {
-  return run('git', args, { cwd, timeout });
+export function git(args, { cwd, timeout, input } = {}) {
+  return run('git', args, { cwd, timeout, input });
 }
 
 export function repoRoot(cwd) {
@@ -18,9 +19,23 @@ export function mainCheckout(cwd) {
   return result.ok ? path.dirname(path.resolve(result.out)) : null;
 }
 
+function rebasingBranch(cwd) {
+  const markers = git(['rev-parse', '--git-path', 'rebase-merge/head-name', '--git-path', 'rebase-apply/head-name'], { cwd });
+  for (const marker of markers.ok ? markers.out.split('\n') : []) {
+    try {
+      const head = fs.readFileSync(path.resolve(cwd, marker.trim()), 'utf8').trim();
+      if (head.startsWith('refs/heads/')) return head.slice('refs/heads/'.length);
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 export function currentBranch(cwd) {
   const result = git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd });
-  return result.ok ? result.out : '';
+  if (!result.ok) return '';
+  return result.out === 'HEAD' ? (rebasingBranch(cwd) ?? result.out) : result.out;
 }
 
 export function defaultBranch(cwd) {
@@ -44,6 +59,12 @@ export function fetchOrigin(cwd, timeout = 120_000) {
   return git(['fetch', 'origin', '--prune'], { cwd, timeout });
 }
 
+export function fastForwardDefault(root) {
+  if (!isDefaultBranch(currentBranch(root), root)) return { ok: true, skipped: true };
+  const merged = git(['merge', '--ff-only', '-q', baseRef(root)], { cwd: root, timeout: 60_000 });
+  return merged.ok ? { ok: true } : { ok: false, err: merged.err.split('\n')[0] };
+}
+
 export function mergeBase(cwd, ref) {
   const result = git(['merge-base', 'HEAD', ref], { cwd });
   return result.ok ? result.out : null;
@@ -60,10 +81,19 @@ export function hasChanges(cwd) {
   return result.ok && result.out.length > 0;
 }
 
+function stageWork(cwd) {
+  git(['add', '-u'], { cwd });
+  const untracked = git(['ls-files', '-z', '--others', '--exclude-standard'], { cwd });
+  const files = untracked.ok ? untracked.out.split('\0').filter(Boolean) : [];
+  const kept = files.filter((file) => !SECRET_LIKE.test(file));
+  if (kept.length) git(['add', '--pathspec-from-file=-', '--pathspec-file-nul'], { cwd, input: kept.join('\0') });
+  return files.filter((file) => SECRET_LIKE.test(file));
+}
+
 export function commitAll(cwd, message) {
-  if (!hasChanges(cwd)) return false;
-  git(['add', '-A'], { cwd });
-  return git(['commit', '-q', '-m', message], { cwd }).ok;
+  if (!hasChanges(cwd)) return { committed: false, leftOut: [] };
+  const leftOut = stageWork(cwd);
+  return { committed: git(['commit', '-q', '-m', message], { cwd }).ok, leftOut };
 }
 
 export function pushBranch(cwd, timeout = 120_000) {
@@ -79,8 +109,8 @@ export function checkpoint(cwd, issue) {
 }
 
 export function changedFiles(cwd, base) {
-  const result = git(['diff', '--name-only', `${base}...HEAD`], { cwd, timeout: 60_000 });
-  return result.ok ? { ok: true, files: result.out.split('\n').filter(Boolean) } : { ok: false, error: result.err };
+  const result = git(['diff', '--name-only', '--no-renames', '-z', `${base}...HEAD`], { cwd, timeout: 60_000 });
+  return result.ok ? { ok: true, files: result.out.split('\0').filter(Boolean) } : { ok: false, error: result.err };
 }
 
 function slugify(text, maxLength = 24) {

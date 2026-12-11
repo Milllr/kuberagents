@@ -62,10 +62,11 @@ function takeoverReason(meta, { heartbeat, stalledAt, now, leaseMinutes, stallGr
   return null;
 }
 
-export function takeovers(open, { heartbeats, stalledAt, now, owned = new Set(), leaseMinutes, stallGraceMinutes }) {
+export function takeovers(open, { heartbeats, stalledAt, now, owned = new Set(), lanes, leaseMinutes, stallGraceMinutes }) {
   const found = [];
   for (const meta of open) {
     if (meta.control || meta.human || owned.has(meta.number)) continue;
+    if (lanes && !lanes.includes(meta.lane)) continue;
     if (![STATUS.doing, STATUS.stalled].includes(meta.status)) continue;
     const reason = takeoverReason(meta, {
       heartbeat: heartbeats.get(meta.number) || meta.updatedAt || 0,

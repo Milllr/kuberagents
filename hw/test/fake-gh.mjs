@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 
 const DATABASE = process.env.HW_FAKE_DB;
 const args = process.argv.slice(2);
@@ -17,6 +19,53 @@ const save = () => fs.writeFileSync(DATABASE, JSON.stringify(database, null, 2))
 const findIssue = (number) => database.issues.find((issue) => issue.number === Number(number));
 const bodyFrom = () => (option('--body-file') === '-' ? stdin() : (option('--body') ?? ''));
 const login = (who) => (who === '@me' ? database.me : who);
+const flagText = (name) => {
+  try {
+    return fs.readFileSync(path.join(path.dirname(DATABASE), `${name}.flag`), 'utf8').trim();
+  } catch {
+    return '';
+  }
+};
+const issueOfBranch = (branch) => /\/(\d+)_/.exec(branch ?? '')?.[1] ?? '';
+const green = (pull) => (pull.statusCheckRollup ?? []).every((check) => check.conclusion === 'SUCCESS');
+
+function branchHead(branch) {
+  try {
+    return execFileSync('git', ['--git-dir', database.origin, 'rev-parse', `refs/heads/${branch}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function mergePull(pull) {
+  Object.assign(pull, { state: 'MERGED', mergedAt: now() });
+  for (const closes of pull.body.matchAll(/closes #(\d+)/gi)) {
+    const issue = findIssue(closes[1]);
+    if (issue) issue.state = 'CLOSED';
+  }
+  database.merged.push(pull.headRefName);
+}
+
+function startChecks(pull) {
+  pull.statusCheckRollup = [{ state: 'PENDING' }];
+  pull.checksRunning = true;
+}
+
+function finishChecks(pull) {
+  const failing = [flagText('cibroken'), flagText('ciflaky')].includes(issueOfBranch(pull.headRefName)) && !pull.checkedBefore;
+  Object.assign(pull, { checksRunning: false, checkedBefore: true, statusCheckRollup: [{ conclusion: failing ? 'FAILURE' : 'SUCCESS' }] });
+  if (failing) database.runs.push({ databaseId: ++database.seq, branch: pull.headRefName, headSha: pull.headRefOid, conclusion: 'failure' });
+  if (pull.autoMergeRequest && green(pull)) mergePull(pull);
+}
+
+function refresh(pull) {
+  if (pull.state !== 'OPEN') return;
+  if (pull.checksRunning) return finishChecks(pull);
+  const sha = branchHead(pull.headRefName);
+  if (!sha || sha === pull.headRefOid) return;
+  pull.headRefOid = sha;
+  startChecks(pull);
+}
 
 function page(items, target) {
   const query = new URLSearchParams(target.split('?')[1] ?? '');
@@ -94,28 +143,47 @@ function pullRequestCommand(action) {
   if (action === 'list') {
     const head = option('--head');
     const state = (option('--state') ?? 'open').toUpperCase();
+    for (const pull of database.prs) refresh(pull);
+    save();
     const listed = database.prs.filter((pull) => (!head || pull.headRefName === head) && (state === 'ALL' || pull.state === state));
     return print(listed.map((pull) => fields(pull, option('--json'))));
   }
   if (action === 'create') {
     const number = ++database.issueSeq;
     const url = `https://github.com/team/hack/pull/${number}`;
-    database.prs.push({ number, title: option('--title'), body: bodyFrom(), headRefName: option('--head'), state: 'OPEN', url, statusCheckRollup: [{ conclusion: 'SUCCESS' }], autoMergeRequest: null, mergeable: 'MERGEABLE' });
+    const pull = { number, title: option('--title'), body: bodyFrom(), headRefName: option('--head'), headRefOid: branchHead(option('--head')), state: 'OPEN', url, autoMergeRequest: null, mergeable: 'MERGEABLE' };
+    database.prs.push(pull);
+    startChecks(pull);
     save();
     return print(url);
   }
   const pull = database.prs.find((entry) => entry.number === Number(args[2]));
   if (!pull) process.exit(1);
   if (action === 'edit') pull.body = bodyFrom();
-  if (action === 'merge') {
-    Object.assign(pull, { state: 'MERGED', mergedAt: now() });
-    for (const closes of pull.body.matchAll(/closes #(\d+)/gi)) {
-      const issue = findIssue(closes[1]);
-      if (issue) issue.state = 'CLOSED';
-    }
-    database.merged.push(pull.headRefName);
-  }
+  if (action === 'merge' && args.includes('--auto') && !green(pull)) pull.autoMergeRequest = { mergeMethod: 'SQUASH' };
+  else if (action === 'merge') mergePull(pull);
   save();
+  return print('');
+}
+
+function runCommand(action) {
+  if (action === 'list') {
+    const branch = option('--branch');
+    return print(database.runs.filter((entry) => !branch || entry.branch === branch).reverse().map((entry) => fields(entry, option('--json'))));
+  }
+  const entry = database.runs.find((candidate) => candidate.databaseId === Number(args[2]));
+  if (!entry) process.exit(1);
+  if (action === 'view') return print('FAIL apps/api/items.test.ts\n  GET /items: expected 200, got 500\n');
+  if (action === 'rerun') {
+    entry.conclusion = 'success';
+    database.reruns.push(entry.branch);
+    const pull = database.prs.find((candidate) => candidate.headRefName === entry.branch && candidate.state === 'OPEN');
+    if (pull && flagText('ciflaky') === issueOfBranch(entry.branch)) {
+      pull.statusCheckRollup = [{ conclusion: 'SUCCESS' }];
+      if (pull.autoMergeRequest) mergePull(pull);
+    }
+    save();
+  }
   return print('');
 }
 
@@ -125,5 +193,5 @@ else if (group === 'issue') issueCommand(action);
 else if (group === 'pr') pullRequestCommand(action);
 else if (group === 'repo') print('team/hack');
 else if (group === 'label') print('');
-else if (group === 'run') print(action === 'list' ? '[]' : '');
+else if (group === 'run') runCommand(action);
 else process.exit(1);

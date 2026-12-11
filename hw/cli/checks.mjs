@@ -14,7 +14,7 @@ function runConfigured(which) {
     return EXIT.ok;
   }
   say(`> ${command}`);
-  return runShell(command, { cwd: root, inherit: true, timeout: 1_800_000 }).code ?? EXIT.failed;
+  return runShell(command, { cwd: root, inherit: true, timeout: which === 'dev' ? 0 : 1_800_000 }).code ?? EXIT.failed;
 }
 
 export const lint = {

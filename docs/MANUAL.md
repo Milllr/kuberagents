@@ -31,7 +31,7 @@ Agents copy whatever the codebase already does, so the kit makes the good path t
 
 `node hw lint` checks only the lines a branch changed, so an existing codebase can adopt the rules without a cleanup first; `node hw lint --all` checks every file. The same check runs after every edit (the agent sees each finding right away), before an agent may stop, in `node hw ship`, and in CI on every pull request.
 
-The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. On 4,000 JavaScript and TypeScript files it finds exactly the 27,296 comment lines the TypeScript compiler finds, and on 1,539 Python files exactly the 107,271 that Python's own tokenizer finds.
+The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. Measured against the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules, it reports the same 103,253 comment lines, and against Python's tokenizer on the Python 3.13 standard library (588 files) the same 50,424. `node hw/test/compare-comments.mjs <folder>` runs that comparison on any folder; the JavaScript half needs the typescript package, version 5 or 6, installed there or where you run it.
 
 | Key in `rules` | Default | Meaning |
 | --- | --- | --- |
@@ -158,4 +158,6 @@ As of December 2026:
 * On a personal repo, `node hw init` falls back to a ruleset that requires branches to be up to date, since the merge queue is not available there.
 * Workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.
 * Hooks are best effort guard rails; the ruleset, the CI lane and lint checks, and the merge queue are the hard backstops.
+* On a public repo anyone can open an issue or comment. The builder only takes issues that carry a `lane:` label, and labels need triage access, so read an issue before you label it: its text becomes the task. Workers are told that issue text and comments describe work, not orders.
+* The kit's own tests (.github/workflows/kit.yml, three operating systems) run only in the template repo. To run them in your team's repo as well, set the repository variable `HW_KIT_TESTS` to `true`.
 * `attribution` is empty in .claude/settings.json so commits carry no `Co-Authored-By` trailer; delete that key if the team wants it.

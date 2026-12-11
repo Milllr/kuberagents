@@ -9,7 +9,7 @@ on:
       - 'hw.cmd'
       - '.github/workflows/kit.yml'
   push:
-    branches: [main]
+    branches: [main, master]
     paths:
       - 'hw/**'
       - '.claude/**'
@@ -28,6 +28,7 @@ concurrency:
 jobs:
   kit:
     name: kit (${{ matrix.os }}, node ${{ matrix.node }})
+    if: github.event.repository.is_template || vars.HW_KIT_TESTS == 'true'
     strategy:
       fail-fast: false
       matrix:

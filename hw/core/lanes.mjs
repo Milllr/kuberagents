@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { readJSON } from './files.mjs';
+import { readSettingsJSON } from './files.mjs';
 
 const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin';
 const compiledGlobs = new Map();
 
 export function loadLanes(root) {
-  const raw = readJSON(path.join(root, 'hw', 'lanes.json'), {});
+  const raw = readSettingsJSON(path.join(root, 'hw', 'lanes.json'), {});
   return { lanes: raw.lanes ?? {}, shared: raw.shared ?? [], integratorOnly: raw.integratorOnly ?? [] };
 }
 

@@ -31,6 +31,10 @@ function fileOnBranch(repository, branch, file) {
   }
 }
 
+function issueOfBranch(branch) {
+  return /\/(\d+)_/.exec(branch)?.[1] ?? '';
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -52,7 +56,7 @@ function seedRepository(folder) {
   fs.copyFileSync(path.join(KIT, 'hw', 'test', 'fixture-lanes.json'), path.join(main, 'hw', 'lanes.json'));
   const configFile = path.join(main, 'hw', 'config.json');
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-  const builder = { ...config.builder, workers: 3, perLane: 1, idleAuditMinutes: 0, keepAwake: false, maxAttempts: 4 };
+  const builder = { ...config.builder, workers: 4, perLane: 1, idleAuditMinutes: 0, keepAwake: false, maxAttempts: 4 };
   fs.writeFileSync(configFile, JSON.stringify({ ...config, setup: '', check: 'node --version', quickCheck: '', format: '', dev: '', builder }, null, 2));
   git(['config', 'user.email', 'sim@example.com'], main);
   git(['config', 'user.name', 'sim'], main);
@@ -63,11 +67,12 @@ function seedRepository(folder) {
   return { origin, main };
 }
 
-function fakeGitHub(file) {
+function fakeGitHub(file, origin) {
   const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
   const write = (database) => fs.writeFileSync(file, JSON.stringify(database, null, 2));
   write({
     me: 'miller',
+    origin,
     seq: 0,
     issueSeq: 1,
     issues: [{ number: 1, title: 'hw control', body: '', labels: ['hw:control', 'phase:build'], assignees: [], state: 'OPEN', updatedAt: TWO_HOURS_AGO() }],
@@ -75,6 +80,8 @@ function fakeGitHub(file) {
     events: [],
     prs: [],
     merged: [],
+    runs: [],
+    reruns: [],
   });
   return {
     read,
@@ -98,7 +105,7 @@ export async function simulate() {
   const calls = () => fs.readFileSync(path.join(folder, 'claude-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
   try {
     const { origin, main } = seedRepository(folder);
-    const github = fakeGitHub(path.join(folder, 'db.json'));
+    const github = fakeGitHub(path.join(folder, 'db.json'), origin);
     Object.assign(process.env, {
       HW_FAKE_DB: path.join(folder, 'db.json'),
       HW_GH: path.join(KIT, 'hw', 'test', 'fake-gh.mjs'),
@@ -129,6 +136,8 @@ export async function simulate() {
     });
     const orphan = github.read().issueSeq;
     flag('comment', '3');
+    flag('cibroken', '4');
+    flag('ciflaky', '5');
 
     const { Builder } = await import('../builder/builder.mjs');
     let builder = new Builder(main, {});
@@ -149,17 +158,19 @@ export async function simulate() {
     database = github.read();
     const announced = (number, text) => database.comments.some((comment) => comment.issue === number && comment.body.includes(text));
     check('each takeover was announced with its reason', announced(settings.number, 'no heartbeat for') && announced(orphan, 'the builder that had it went quiet'));
-    check('one task per lane at a time (perLane 1)', started.length === 3 && new Set(started.map((task) => task.lane)).size === 3);
+    check('one task per lane at a time (perLane 1), even with a worker free', started.length === 3 && new Set(started.map((task) => task.lane)).size === 3 && !startedIssue(about.number));
     github.edit((data) => data.issues[0].labels.push('builder:stop'));
     await cycle();
     const kept = Object.values(builder.state.tasks);
     check('the stop label stopped every worker and kept their tasks', kept.length === 3 && kept.every((task) => !task.pid));
+    const interrupted = kept.map((task) => ({ issue: String(task.issue), session: task.sessionId }));
     clearFlag('slow');
     github.edit((data) => (data.issues[0].labels = data.issues[0].labels.filter((label) => label !== 'builder:stop')));
 
     builder = new Builder(main, {});
     await cycle(6);
-    check('interrupted tasks resumed their Claude sessions after a restart', calls().some((call) => call.kind === 'build' && call.resume));
+    const resumedOwnSession = ({ issue, session }) => session && calls().some((call) => call.kind === 'build' && call.issue === issue && call.resumed === session);
+    check('after a restart every interrupted task resumed its own Claude session', interrupted.every(resumedOwnSession));
     check('the first review found a problem and the resumed session fixed it', calls().filter((call) => call.kind === 'review').length >= 2 && calls().some((call) => call.kind === 'build' && call.resume));
 
     let stoppedOnLimit = false;
@@ -197,6 +208,11 @@ export async function simulate() {
     const shipped = homeBranch ? fileOnBranch(origin, homeBranch, 'apps/web/issue_3.ts') : null;
     check('a comment in new code failed the ship check and was fixed before merging', calls().some((call) => call.kind === 'lintfix' && call.issue === '3') && shipped !== null && !shipped.includes('//'));
     const work = database.issues.filter((issue) => !issue.labels.includes('hw:control'));
+    const reruns = database.reruns.map((branch) => issueOfBranch(branch));
+    const fixedFor = (number) => calls().some((call) => call.kind === 'cifix' && call.issue === number);
+    const mergedIssue = (number) => database.merged.some((branch) => issueOfBranch(branch) === number);
+    check('a failed CI run got a fix commit, passed on the new push and merged', fixedFor('4') && mergedIssue('4') && !reruns.includes('4'));
+    check('a flaky CI failure with nothing to fix was rerun, then merged', fixedFor('5') && reruns.includes('5') && mergedIssue('5'));
     check('the builder reached completion', complete);
     check('every task, the orphan and the audit gap ended merged or closed', work.length === 8 && work.every((issue) => issue.state === 'CLOSED'));
     check('the audit filed a polish gap issue', work.some((issue) => issue.labels.includes('gap')));

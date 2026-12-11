@@ -5,21 +5,26 @@ import { parseHwBlock } from './tasks.mjs';
 export const SPEC_FILE = 'docs/SPEC.md';
 export const FEATURES_FILE = 'docs/features.json';
 
-const HEADING = /^#{1,2}\s+(.+?)\s*#*\s*$/;
-const LIST_ITEM = /^\s*(?:[*+-]|\d+[.)])\s+(.*\S)\s*$/;
-const PLACEHOLDER = /^(?:none|nothing|n\/a)\.?$/i;
+const HEADING = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+const FENCE = /^\s*(```|~~~)/;
+const LIST_ITEM = /^\s*(?:[*+-]|\d+[.)])\s+(?:\[( |x|X)\]\s*)?(.*\S)\s*$/;
+const PLACEHOLDER = /^(?:none|nothing|n\/a)\b/i;
 
 export function openQuestions(specText) {
   const questions = [];
-  let inside = false;
+  let level = 0;
+  let fenced = false;
   for (const line of specText.split('\n')) {
+    if (FENCE.test(line)) fenced = !fenced;
+    if (fenced || FENCE.test(line)) continue;
     const heading = HEADING.exec(line);
     if (heading) {
-      inside = /^open questions$/i.test(heading[1]);
+      if (/^open questions\W*$/i.test(heading[2])) level = heading[1].length;
+      else if (level && heading[1].length <= level) level = 0;
       continue;
     }
-    const item = inside ? LIST_ITEM.exec(line) : null;
-    if (item && !PLACEHOLDER.test(item[1])) questions.push(item[1]);
+    const item = level ? LIST_ITEM.exec(line) : null;
+    if (item && !/x/i.test(item[1] ?? '') && !PLACEHOLDER.test(item[2])) questions.push(item[2]);
   }
   return questions;
 }
@@ -48,8 +53,8 @@ export function specProblems(root, lanes) {
   for (const [index, feature] of features.entries()) {
     const name = feature.id ?? `feature ${index + 1}`;
     if (!feature.id) problems.push(`${name} in ${FEATURES_FILE} has no id`);
-    else if (seen.has(feature.id)) problems.push(`${feature.id} appears twice in ${FEATURES_FILE}`);
-    seen.add(feature.id);
+    else if (seen.has(String(feature.id))) problems.push(`${feature.id} appears twice in ${FEATURES_FILE}`);
+    seen.add(String(feature.id));
     if (!feature.title) problems.push(`${name} has no title`);
     if (!lanes.includes(feature.lane)) problems.push(`${name} has lane "${feature.lane ?? ''}", which is not in hw/lanes.json`);
     if (!filled(feature.acceptance)) problems.push(`${name} has no acceptance steps, so nobody can tell when it is done`);
@@ -59,8 +64,8 @@ export function specProblems(root, lanes) {
 }
 
 export function uncoveredFeatures(features, issues) {
-  const covered = new Set(issues.map((issue) => parseHwBlock(issue.body ?? '').feature).filter(Boolean));
-  return (features ?? []).map((feature) => feature.id).filter((id) => id && !covered.has(id));
+  const covered = new Set(issues.map((issue) => String(parseHwBlock(issue.body ?? '').feature)).filter(Boolean));
+  return (features ?? []).map((feature) => feature.id).filter((id) => id !== undefined && id !== '' && !covered.has(String(id)));
 }
 
 export function readinessProblems(phase, { root, lanes, issues }) {

@@ -65,7 +65,7 @@ function addWorktree(root, target, { lane, issue, title }) {
     return { added, branch: remote, continued: true };
   }
   const branch = taskBranchName(lane, issue, title);
-  const added = git(['worktree', 'add', '-b', branch, target, baseRef(root)], { cwd: root, timeout: 120_000 });
+  const added = git(['worktree', 'add', '--no-track', '-b', branch, target, baseRef(root)], { cwd: root, timeout: 120_000 });
   return { added, branch, continued: false };
 }
 
@@ -73,7 +73,11 @@ export function openTaskWorktree({ root, config, lane, issue, title, fetch = tru
   const name = worktreeName(lane, issue);
   const target = path.join(worktreesOf(root), name);
   if (fetch) fetchOrigin(root);
-  if (fs.existsSync(target)) return { ok: true, name, path: target, branch: currentBranch(target), created: false, continued: true, copied: [] };
+  if (fs.existsSync(target)) {
+    const branch = currentBranch(target);
+    if (git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`], { cwd: target }).ok) git(['merge', '--ff-only', '-q', `origin/${branch}`], { cwd: target, timeout: 60_000 });
+    return { ok: true, name, path: target, branch, created: false, continued: true, copied: [] };
+  }
   git(['worktree', 'prune'], { cwd: root });
   fs.mkdirSync(worktreesOf(root), { recursive: true });
   const { added, branch, continued } = addWorktree(root, target, { lane, issue, title });

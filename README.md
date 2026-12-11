@@ -1,4 +1,4 @@
-<img src=".github/readme/kuberagents.gif" width="100%" alt="hw simulate running the whole builder loop against a fake GitHub and a fake Claude: tasks built, reviewed, fixed, queued and merged lane by lane, two takeovers, a usage limit, a comment caught by the code rules, the audits, and all 19 checks passing">
+<img src=".github/readme/kuberagents.gif" width="100%" alt="hw simulate running the whole builder loop against a fake GitHub and a fake Claude: tasks built, reviewed, fixed, queued and merged lane by lane, two takeovers, a usage limit, a comment caught by the code rules, a failed CI run fixed and a flaky one rerun, the audits, and all 21 checks passing">
 
 # kuberagents
 
@@ -30,7 +30,7 @@ git clone https://github.com/Milllr/kuberagents && cd kuberagents
 node hw simulate
 ```
 
-That runs the whole loop against a fake GitHub and a fake Claude: the plan, two takeovers, reviews and fixes, a usage limit, a comment caught before it merged, the audits, done. It needs Node 22 or newer and Git, no accounts, and it spends nothing. The animation at the top is a real run.
+That runs the whole loop against a fake GitHub and a fake Claude: the plan, two takeovers, reviews and fixes, a usage limit, a comment caught before it merged, a failed CI run and a flaky one, the audits, done. It needs Node 22 or newer and Git, no accounts, and it spends nothing. The animation at the top is a real run.
 
 ## What keeps it from falling apart
 
@@ -46,10 +46,10 @@ That runs the whole loop against a fake GitHub and a fake Claude: the plan, two 
 
 ## How it's tested
 
-* More than 100 self checks: the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, the code rules and Windows command quoting (`node hw selftest`)
-* 19 end to end checks in the simulation above (`node hw simulate`)
+* More than 150 self checks: the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, the code rules and Windows command quoting (`node hw selftest`)
+* 21 end to end checks in the simulation above (`node hw simulate`)
 * Both run on Linux, macOS and Windows in CI, and passed by hand on Windows with Claude Code installed through npm
-* The comment checker finds exactly what the TypeScript compiler finds in 4,000 files (27,296 comment lines), and what Python's own tokenizer finds in 1,539 files (107,271)
+* The comment checker agrees line for line with the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules (103,253 comment lines) and with Python's tokenizer on the Python 3.13 standard library (588 files, 50,424 lines). Run the same comparison on your own code with `node hw/test/compare-comments.mjs <folder>`
 * No dependencies: one Node command line, git worktrees, GitHub and Claude Code
 
 ## How it compares

@@ -11,9 +11,9 @@ import { laneFromBranch, laneNames, loadLanes } from '../core/lanes.mjs';
 import { launchSpec, runShell } from '../core/proc.mjs';
 import { describeLint, lintRepository } from '../core/rules.mjs';
 import { startable } from '../core/schedule.mjs';
-import { ACTIVE_STATUSES, MARKERS, STATUS, issueMeta } from '../core/tasks.mjs';
+import { ACTIVE_STATUSES, MARKERS, STATUS, issueMeta, labelNames } from '../core/tasks.mjs';
 import { findWorktree, openTaskWorktree, removeTaskWorktree } from '../core/worktree.mjs';
-import { bad, checkoutRoot, mainRoot, ok, say, tail } from './output.mjs';
+import { bad, catchUp, checkoutRoot, mainRoot, ok, say, tail, warn } from './output.mjs';
 
 class ClaimLost extends HwError {}
 
@@ -46,7 +46,9 @@ function openTask({ root, github, number, lane, force, launchClaude }) {
   if (!lanes.lanes[laneName]) fail(`unknown lane "${laneName}". Lanes: ${laneNames(lanes).join(', ')}`);
   const claim = github.claim(number, { unassign: force ? others : [] });
   if (!claim.won) throw new ClaimLost(`${claim.winner} claimed #${number} a moment earlier`);
-  github.editIssue(number, { add: [STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked, ...(meta.builder ? ['builder'] : [])] });
+  const labelled = github.editIssue(number, { add: [STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked, ...(meta.builder ? ['builder'] : [])] });
+  if (!labelled.ok) warn(`#${number} is yours, but its labels did not update (${labelled.err}); fix them on GitHub so the builder knows`);
+  github.upsertMarkedComment(number, MARKERS.heartbeat, `Last heartbeat at ${new Date().toISOString()} from ${github.login()} (human)`);
   ok(`issue #${number} claimed`);
   say('Fetching origin ...');
   const config = loadConfig(root);
@@ -98,7 +100,7 @@ export const newTask = {
   options: { lane: { type: 'string' }, force: { type: 'boolean' }, 'no-claude': { type: 'boolean' } },
   run({ positionals: [issue], values }) {
     if (!/^\d+$/.test(issue ?? '')) usage(this.usage);
-    const root = mainRoot();
+    const root = catchUp(mainRoot());
     return openTask({ root, github: new GitHub({ cwd: root }), number: Number(issue), lane: values.lane, force: values.force, launchClaude: !values['no-claude'] });
   },
 };
@@ -110,7 +112,7 @@ export const next = {
   group: 'Work on a task',
   options: { lane: { type: 'string' }, code: { type: 'boolean' }, 'no-claude': { type: 'boolean' } },
   run({ values }) {
-    const root = mainRoot();
+    const root = catchUp(mainRoot());
     const github = new GitHub({ cwd: root });
     const open = (github.openIssues() ?? fail('GitHub did not answer; try again')).map(issueMeta);
     const lanes = laneNames(loadLanes(root)).filter((lane) => !values.lane || lane === values.lane);
@@ -189,7 +191,8 @@ export const release = {
     const github = new GitHub({ cwd: root });
     const worktree = findWorktree(root, issue);
     if (worktree) {
-      commitAll(worktree.path, `wip: handing off (#${issue})`);
+      const { leftOut } = commitAll(worktree.path, `wip: handing off (#${issue})`);
+      if (leftOut.length) warn(`left out files that look like secrets: ${leftOut.join(', ')}`);
       if (pushBranch(worktree.path, 60_000).ok) ok('work pushed');
       else bad('could not push the branch; the builder starts from what is on GitHub');
     }
@@ -210,9 +213,11 @@ export const keep = {
     if (!/^\d+$/.test(issue ?? '')) usage(this.usage);
     const root = mainRoot();
     const github = new GitHub({ cwd: root });
-    github.editIssue(Number(issue), { add: [STATUS.doing], remove: [STATUS.stalled], assign: ['@me'] });
+    const builderHadIt = labelNames(github.issue(Number(issue))?.labels).includes('builder');
+    const edited = github.editIssue(Number(issue), { add: [STATUS.doing], remove: [STATUS.stalled, ...(builderHadIt ? ['builder'] : [])], assign: ['@me'] });
+    if (!edited.ok) fail(`could not update #${issue}: ${edited.err}`);
     github.upsertMarkedComment(Number(issue), MARKERS.heartbeat, `Last heartbeat at ${new Date().toISOString()} from ${github.login()} (human)`);
-    ok(`#${issue} is yours again`);
+    ok(builderHadIt ? `#${issue} is yours again; the builder lets go of it within a few minutes and leaves its work pushed` : `#${issue} is yours again`);
     return EXIT.ok;
   },
 };
@@ -238,14 +243,18 @@ export const ship = {
     const config = loadConfig(root);
     const gates = { skipCheck: Boolean(values['skip-check']) };
     if (!passesGates(root, config, gates)) return EXIT.checkFailed;
-    commitAll(root, issue ? `chore(${lane}): finish #${issue}` : `chore(${lane}): finish ${branch}`);
+    const { leftOut } = commitAll(root, issue ? `chore(${lane}): finish #${issue}` : `chore(${lane}): finish ${branch}`);
+    if (leftOut.length) warn(`left out files that look like secrets: ${leftOut.join(', ')}`);
     fetchOrigin(root);
     const base = baseRef(root);
     const before = mergeBase(root, base);
-    if (!git(['rebase', '--autostash', base], { cwd: root, timeout: 300_000 }).ok) {
+    const pushedBefore = `origin/${branch}`;
+    const behindRemote = git(['rev-parse', '--verify', '--quiet', pushedBefore], { cwd: root }).ok && !git(['merge-base', '--is-ancestor', pushedBefore, 'HEAD'], { cwd: root }).ok;
+    for (const onto of behindRemote ? [pushedBefore, base] : [base]) {
+      if (git(['rebase', '--autostash', onto], { cwd: root, timeout: 300_000 }).ok) continue;
       const conflicts = git(['diff', '--name-only', '--diff-filter=U'], { cwd: root }).out;
       git(['rebase', '--abort'], { cwd: root });
-      say(`CONFLICT rebasing on ${base}:\n${conflicts}`);
+      say(`CONFLICT rebasing on ${onto}:\n${conflicts}`);
       return EXIT.conflict;
     }
     if (mergeBase(root, base) !== before && !passesGates(root, config, gates)) return EXIT.checkFailed;

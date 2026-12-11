@@ -49,7 +49,7 @@ Tasks labelled `human` need hands, hardware or a login. The builder never takes 
 
 ## Gotchas
 
-When a human has to correct Claude, make the correction a check first, so it can never happen again: a ban in hw/config.json (`rules.bans`: a pattern, the files it covers, and a message that says what to do instead) or a test. Only when it cannot be checked, add one line here.
+When a human has to correct Claude, make the correction a check first, so it can never happen again: a ban in hw/config.json (`rules.bans`: a pattern, the files it covers, and a message that says what to do instead) or a test. hw/config.json belongs to the integrator, so from any other lane ask your human to have the integrator add the ban. Only when it cannot be checked, add one line here.
 
 * Never use an em dash or an en dash anywhere: copy, labels, comments, docs, commit messages. Use a period, a comma or a colon.
 * Never add a Co-Authored-By, Claude-Session or "Generated with" line to a commit or a PR. Commits are authored as the person whose laptop it is.

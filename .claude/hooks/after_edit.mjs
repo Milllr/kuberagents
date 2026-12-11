@@ -17,7 +17,7 @@ runHook((input) => {
   const file = toRepoPath(workspace.root, absolute);
   if (!isInsideRepo(file) || !fs.existsSync(absolute)) return 0;
   const { format } = loadConfig(workspace.root);
-  if (format) runShell(format.replaceAll('{file}', quoteForShell(file)), { cwd: workspace.root, timeout: 25_000 });
+  if (format) runShell(format.replaceAll('{file}', () => quoteForShell(`./${file}`)), { cwd: workspace.root, timeout: 25_000 });
   const violations = lintFile(workspace.root, file, baseRef(workspace.root));
   if (!violations.length) return 0;
   return giveFeedback(describeLint({ problems: [], violations, checked: 1 }));

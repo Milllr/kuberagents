@@ -3,17 +3,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { summarizeRun } from '../builder/worker.mjs';
+import { summarizeRun, workerAlive } from '../builder/worker.mjs';
 import { COMMANDS } from '../cli/commands.mjs';
-import { findComments, isDirective, languageOf } from '../core/comments.mjs';
+import { findComments, isDirective, isGenerated, languageOf } from '../core/comments.mjs';
 import { RULE_DEFAULTS, configProblems, loadConfig } from '../core/config.mjs';
 import { copyTree } from '../core/files.mjs';
+import { commitAll } from '../core/git.mjs';
+import { GitHub } from '../core/github.mjs';
 import { globToRegExp, laneDecision, loadLanes } from '../core/lanes.mjs';
 import { IS_WINDOWS, batchCommandLine, launchSpec, run, versionAtLeast } from '../core/proc.mjs';
 import { addedLines, checkSource, lintRepository } from '../core/rules.mjs';
-import { loadFeatures, readinessProblems, specProblems, uncoveredFeatures } from '../core/spec.mjs';
+import { loadFeatures, openQuestions, readinessProblems, specProblems, uncoveredFeatures } from '../core/spec.mjs';
 import { startable, takeovers } from '../core/schedule.mjs';
-import { formatHwBlock, parseHwBlock } from '../core/tasks.mjs';
+import { formatHwBlock, issueMeta, parseHwBlock } from '../core/tasks.mjs';
 
 const KIT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const LANES = JSON.parse(fs.readFileSync(path.join(KIT, 'hw', 'test', 'fixture-lanes.json'), 'utf8'));
@@ -63,6 +65,10 @@ function scheduling(expect) {
     { ...options, owned: new Set([31]), heartbeats: new Map([[30, now - 60 * MINUTE], [31, now - 60 * MINUTE], [32, now - MINUTE]]), stalledAt: new Map() },
   );
   expect("takeover: a dead builder's task, never this builder's own or a live one", builders.map((entry) => entry.meta.number).join() === '30' && builders[0].reason.includes('builder'));
+  const outsider = issueMeta({ number: 40, title: 'from a stranger', labels: [{ name: 'status:stalled' }], assignees: [], body: formatHwBlock({ lane: 'web', priority: 0 }) });
+  const unpicked = startable([{ ...outsider, status: 'status:todo' }], [], lanes, { slots: 5, perLane: 1 }).length === 0;
+  const untaken = takeovers([outsider], { ...options, lanes, heartbeats: new Map(), stalledAt: new Map() }).length === 0;
+  expect('scheduling: an issue without a lane label is never started or taken over, whatever its body says', outsider.lane === '' && unpicked && untaken);
 }
 
 function runSummaries(expect, folder) {
@@ -85,6 +91,14 @@ function runSummaries(expect, folder) {
   const cut = summarizeRun(write('cut', [init]));
   expect('a worker cut off before its result is interrupted and keeps its session', cut.outcome === 'interrupted' && cut.sessionId === 's1');
   expect('any other error is retried later', outcome('other', [init, failed('Overloaded')]) === 'error');
+  expect('a 429 that recovered does not turn a later error into a usage limit', outcome('recovered', [init, retry, { type: 'assistant', session_id: 's1' }, failed('Overloaded')]) === 'error');
+  const log = write('alive', [init]);
+  const task = { pid: process.pid, logFile: log, savedAt: Date.now() };
+  fs.writeFileSync(`${log}.alive`, '');
+  const fresh = workerAlive(task);
+  const stale = new Date(Date.now() - 5 * MINUTE);
+  fs.utimesSync(`${log}.alive`, stale, stale);
+  expect('a worker counts as alive while its heartbeat file is fresh, and dead once it goes stale', fresh && !workerAlive(task));
 }
 
 function commentScanner(expect) {
@@ -101,12 +115,22 @@ function commentScanner(expect) {
     ['PowerShell comments, not hashes in strings or here-strings', 'a.ps1', "$a = 'it''s # fine' # yes\n<# block\n#>\n$b = @\"\n# not\n\"@", [1, 2]],
     ['Lua long comments, not long strings', 'a.lua', '--[[ long\ncomment ]]\nlocal s = [[ -- not ]]\n-- yes', [1, 4]],
     ['Vue templates, scripts and styles', 'a.vue', '<template>\n  <!-- hi -->\n</template>\n<script>\nconst a = 1 // c\n</script>', [2, 5]],
-    ['SCSS url() is not a comment', 'a.scss', 'a { background: url(//cdn/x.png); } // c', [1]],
+    ['SCSS url() is not a comment', 'a.scss', 'a { background: url(//cdn/x.png); }\n// c', [2]],
+    ['a regex after => is not a comment, the trailing one is', 'a.ts', 'const isRoot = (p) => /^\\/*$/.test(p);\nconst q = (s) => /"/.test(s); // why', [2]],
+    ['division after a property named like a keyword', 'a.ts', 'const share = stats.new / stats.total; // share', [1]],
+    ['a comment right after a number', 'a.ts', 'const a = 1// c', [1]],
+    ['shell escapes outside quotes', 'a.sh', "echo It\\'s fine\necho 'see # here' # real", [2]],
+    ['PHP only inside its tags, HTML comments outside', 'a.php', '<h1>Item #1</h1>\n<?php echo $x; // note\n?>\n<p>#2</p>\n<!-- html -->', [2, 5]],
+    ['Ruby regex literals are not comments', 'a.rb', 'x = line =~ /^#/ # real\ny = s.split(/#{sep}/)', [1]],
+    ['C++ raw strings are not comments', 'a.cpp', 'auto j = R"({"url": "https://x"})"; // real', [1]],
   ];
+  const opener = /^(\/\/|\/\*|#|--|<!--|<#|\{\/\*|=begin)/;
   for (const [label, file, source, lines] of cases) {
-    expect(`comments: ${label}`, JSON.stringify(findComments(source, languageOf(file)).map((comment) => comment.start)) === JSON.stringify(lines));
+    const found = findComments(source, languageOf(file));
+    expect(`comments: ${label}`, JSON.stringify(found.map((comment) => comment.start)) === JSON.stringify(lines) && found.every((comment) => opener.test(comment.text)));
   }
-  expect('comments: tool directives are allowed', ['// eslint-disable-next-line no-x', '# type: ignore', '//go:build linux', '// @ts-expect-error'].every(isDirective));
+  expect('comments: tool directives are allowed', ['// eslint-disable-next-line no-x', '# type: ignore', '//go:build linux', '// @ts-expect-error', '<!-- eslint-disable-next-line vue/no-v-html -->', '<!-- svelte-ignore a11y-click -->', '// @vitest-environment jsdom'].every(isDirective));
+  expect('comments: a generated marker only counts in a header comment', isGenerated('// Code generated by protoc. DO NOT EDIT.\npackage x') && !isGenerated('const banner = "DO NOT EDIT";\n// note'));
   expect('comments: a plain note is not a directive', !isDirective('// fetch the items first'));
   expect('comments: unknown file types are not scanned', languageOf('notes.md') === null && languageOf('data.json') === null);
 }
@@ -114,20 +138,24 @@ function commentScanner(expect) {
 function lintRules(expect) {
   const diff = [
     'diff --git a/apps/web/a.ts b/apps/web/a.ts',
+    'index 1111111..2222222 100644',
     '--- a/apps/web/a.ts',
     '+++ b/apps/web/a.ts',
     '@@ -3,0 +4,2 @@',
     '+x',
-    '+y',
+    '+++count;',
     '@@ -10 +12 @@',
     '-a',
     '+b',
+    'diff --git "a/sp\\303\\251cial.ts" "b/sp\\303\\251cial.ts"',
+    'new file mode 100644',
+    '--- /dev/null',
     '+++ "b/sp\\303\\251cial.ts"',
     '@@ -0,0 +1 @@',
     '+z',
   ].join('\n');
   const added = addedLines(diff);
-  expect('diffs: added lines are read from every hunk, quoted paths included', [...added.get('apps/web/a.ts')].join() === '4,5,12' && added.get('spécial.ts')?.has(1));
+  expect('diffs: added lines come from every hunk body, a ++ line stays content, quoted paths included', [...added.get('apps/web/a.ts')].join() === '4,5,12' && added.get('spécial.ts')?.has(1));
   const rules = { ...RULE_DEFAULTS, comments: false, bans: [{ pattern: '\\buseEffect\\(', files: ['apps/web/**'], message: 'derive state instead' }] };
   const source = 'useEffect(() => {});\nconst a = 1;\nuseEffect(() => {});';
   const found = checkSource({ file: 'apps/web/a.tsx', source, lines: new Set([3]), rules });
@@ -138,6 +166,40 @@ function lintRules(expect) {
   expect('rules: generated files are skipped', checkSource({ file: 'a.ts', source: '// @generated\n// anything', lines: null, rules: RULE_DEFAULTS }).length === 0);
   const broken = configProblems({ ...loadConfig(KIT), rules: { ...RULE_DEFAULTS, bans: [{ pattern: '(', message: '' }] } });
   expect('config: a broken ban pattern and a missing message are reported', broken.some((problem) => problem.includes('pattern')) && broken.some((problem) => problem.includes('message')));
+}
+
+function configFiles(expect, folder) {
+  const root = path.join(folder, 'config');
+  fs.mkdirSync(path.join(root, 'hw'), { recursive: true });
+  const file = path.join(root, 'hw', 'config.json');
+  fs.writeFileSync(file, `\uFEFF${JSON.stringify({ check: 'npm test' })}`);
+  expect('config: a file saved with a byte order mark still loads', loadConfig(root).check === 'npm test');
+  fs.writeFileSync(file, '{ "check": "npm test", }');
+  let message = '';
+  try {
+    loadConfig(root);
+  } catch (error) {
+    message = error.message;
+  }
+  expect('config: a broken hw/config.json stops with a message that names it', message.includes('hw/config.json is not valid JSON'));
+}
+
+function githubForks(expect, folder) {
+  const database = path.join(folder, 'gh.json');
+  const pull = (number, isCrossRepository) => ({ number, headRefName: 'web/1_x', state: 'OPEN', isCrossRepository, url: `https://github.com/team/hack/pull/${number}` });
+  fs.writeFileSync(database, JSON.stringify({ me: 'me', issues: [], comments: [], events: [], merged: [], seq: 0, issueSeq: 2, prs: [pull(1, true), pull(2, false)] }));
+  const saved = { HW_GH: process.env.HW_GH, HW_FAKE_DB: process.env.HW_FAKE_DB };
+  Object.assign(process.env, { HW_GH: path.join(KIT, 'hw', 'test', 'fake-gh.mjs'), HW_FAKE_DB: database });
+  try {
+    const github = new GitHub({ cwd: folder });
+    const own = github.pullRequestsFor('web/1_x')?.map((entry) => entry.number).join() === '2' && github.openPullRequestFor('web/1_x')?.number === 2;
+    expect('github: a pull request from a fork never counts as the task branch', own && github.openPullRequests().length === 1);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 function launching(expect) {
@@ -199,6 +261,9 @@ function specGates(expect, folder) {
   expect('grill gate: a finished grill lets the plan start', specProblems(root, lanes).length === 0);
   expect('build gate: a feature with no task blocks the build', uncoveredFeatures(loadFeatures(root), [{ body: formatHwBlock({ feature: 'F1', lane: 'web' }) }]).join() === 'F2');
   expect('build gate: no answer from GitHub blocks the build instead of passing it', readinessProblems('build', { root, lanes, issues: () => null }).length === 1);
+  expect('build gate: numeric feature ids match their tasks', uncoveredFeatures([{ id: 1 }], [{ body: formatHwBlock({ feature: 1, lane: 'web' }) }]).length === 0);
+  const questions = openQuestions('### Open questions:\n\n- [x] Logo: settled\n- [ ] Which store?\n* None yet.\n\n```\n# not a heading\n```\n- Payment provider?\n## Next\n- not a question');
+  expect('grill gate: open questions read right through checkboxes, placeholders, code blocks and heading levels', questions.join('|') === 'Which store?|Payment provider?');
 }
 
 function makeRepository(folder) {
@@ -214,7 +279,12 @@ function makeRepository(folder) {
   fs.writeFileSync(path.join(repo, 'hw', 'config.json'), JSON.stringify({ setup: '', check: '', quickCheck: '', format: '', dev: '', builder: { checkpointMinutes: 0 }, rules: {} }));
   fs.mkdirSync(path.join(repo, 'apps', 'web'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'apps', 'web', 'legacy.ts'), '// an old comment from before the rules\nexport const legacy = 1;\n');
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'mixed.ts'), 'export const a = 1;\n// legacy note\nexport const b = 2;\nexport const c = 3;\n');
+  fs.mkdirSync(path.join(repo, 'contracts'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'contracts', 'types.ts'), 'export type Item = { id: string };\n');
   fs.writeFileSync(path.join(repo, '.gitignore'), '.hw/\n');
+  git(['config', 'diff.mnemonicPrefix', 'true'], repo);
+  git(['config', 'diff.interHunkContext', '3'], repo);
   git(['add', '.'], repo);
   git(['commit', '-q', '-m', 'init'], repo);
   git(['remote', 'add', 'origin', origin], repo);
@@ -248,11 +318,35 @@ function hooks(expect, folder) {
   expect('git guard: a commit on the default branch is blocked', hook('git_guard.mjs', bash('git add . && git commit -m x')).denied);
 
   git(['checkout', '-q', '-b', 'web/12_login_form']);
+  const mainCopy = path.join(folder, 'main-copy');
+  git(['worktree', 'add', '-q', mainCopy, 'main']);
+  const forward = (file) => file.split(path.sep).join('/');
   expect('lane guard: web may edit apps/web and shared files', !hook('lane_guard.mjs', edit('apps/web/page.tsx')).denied && !hook('lane_guard.mjs', edit('docs/DECISIONS.md')).denied);
   expect('lane guard: web may not edit apps/api or contracts', hook('lane_guard.mjs', edit('apps/api/route.ts')).denied && hook('lane_guard.mjs', edit('contracts/api.ts')).denied);
   expect('lane guard: files outside the repo are ignored', !hook('lane_guard.mjs', { tool_name: 'Write', cwd: repo, tool_input: { file_path: path.join(os.tmpdir(), 'scratch.txt') } }).denied);
-  const allowed = ['git commit -m "feat(web): login (#12)"', 'git push -u origin HEAD', 'git push --force-with-lease', 'gh pr merge --auto --squash', 'git checkout --ours package-lock.json', 'git restore --staged .', 'git clean -n', 'npm test'];
-  for (const command of allowed) expect(`git guard allows: ${command}`, !hook('git_guard.mjs', bash(command)).denied);
+  git(['checkout', '-q', '--detach']);
+  const rebaseState = path.join(repo, '.git', 'rebase-merge');
+  fs.mkdirSync(rebaseState, { recursive: true });
+  fs.writeFileSync(path.join(rebaseState, 'head-name'), 'refs/heads/web/12_login_form\n');
+  expect('lane guard: during a rebase the lane still comes from the branch being rebased', !hook('lane_guard.mjs', edit('apps/web/page.tsx')).denied && hook('lane_guard.mjs', edit('apps/api/route.ts')).denied);
+  fs.rmSync(rebaseState, { recursive: true, force: true });
+  git(['checkout', '-q', 'web/12_login_form']);
+  const allowed = [
+    'git commit -m "feat(web): login (#12)"',
+    'git commit -m "docs: never git push --force; a & b (#12)"',
+    'git push -u origin HEAD',
+    'git push --force-with-lease',
+    'gh pr merge --auto --squash',
+    'git checkout --ours package-lock.json',
+    'git restore --staged .',
+    'git restore -S .',
+    'git clean -n',
+    'git clean -nd',
+    'git config --get core.hooksPath',
+    "cat <<'EOF' > notes.md\ngit push --force\nEOF",
+    'npm test',
+  ];
+  for (const command of allowed) expect(`git guard allows: ${JSON.stringify(command)}`, !hook('git_guard.mjs', bash(command)).denied);
   const blocked = [
     'git push --force origin web/12_login_form',
     'git push -uf origin HEAD',
@@ -269,14 +363,45 @@ function hooks(expect, folder) {
     'git clean -fd',
     'git worktree remove ../x',
     'git branch -D web/12_login_form',
+    'git push "--force" origin HEAD',
+    'git push --forc\\e origin HEAD',
+    'git push \\\n  --force origin HEAD',
+    'git push --forc origin HEAD',
+    'git push -f --force-with-lease',
+    'git push --all origin',
+    'git push --prune origin',
+    'git push origin :web/12_login_form',
+    'git push origin HEAD:refs/heads/main',
+    'git commit -nm x',
+    'git commit --no-verif -m x',
+    'HUSKY=0 git commit -m x',
+    'git config core.hooksPath /dev/null',
+    'gh api -X PUT repos/team/hack/pulls/12/merge',
+    'bash -c "git push --force"',
+    'echo "$(git reset --hard)"',
+    'cat <<EOF\n$(git reset --hard)\nEOF',
+    'git commit -F - <<< "msg"\ngit push --force',
+    'git checkout -- ./',
+    'git reset --har',
+    '"C:\\Program Files\\Git\\cmd\\git.exe" push --force',
+    `git -C "${forward(mainCopy)}" commit -m x`,
+    `cd "${forward(mainCopy)}" && git commit -m x`,
   ];
-  for (const command of blocked) expect(`git guard blocks: ${command}`, hook('git_guard.mjs', bash(command)).denied);
+  for (const command of blocked) expect(`git guard blocks: ${JSON.stringify(command)}`, hook('git_guard.mjs', bash(command)).denied);
+  const powershell = (command) => ({ tool_name: 'PowerShell', cwd: repo, tool_input: { command } });
+  const shells = !hook('git_guard.mjs', powershell('git commit -m "fix C:\\code\\app (#12)"')).denied
+    && ['git push `\n  --force origin HEAD', '& "C:\\Program Files\\Git\\cmd\\git.exe" push --force', 'pwsh -Command "git reset --hard"'].every((command) => hook('git_guard.mjs', powershell(command)).denied);
+  expect('git guard reads PowerShell: backslash paths, backtick line breaks, the call operator and pwsh -Command', shells);
 
   const brief = hook('session_brief.mjs', { cwd: repo, hook_event_name: 'SessionStart' });
   expect('session brief: names the lane and the code rules', brief.code === 0 && brief.out.includes('Lane: web') && brief.out.includes('write no comments'));
   expect('stop check: nothing changed means no block', hook('stop_check.mjs', { cwd: repo, stop_hook_active: false }).code === 0);
   write('apps/web/legacy.ts', '// an old comment from before the rules\nexport const legacy = 1;\nexport const fresh = 2;\n');
   expect('lint: an old comment on an untouched line is not reported', lintRepository(repo, { base: 'origin/main' }).violations.length === 0);
+  write('apps/web/mixed.ts', 'export const a = 10;\n// legacy note\nexport const b = 2;\n// a new note\nexport const c = 3;\n');
+  const mixed = lintRepository(repo, { base: 'origin/main' }).violations.filter((violation) => violation.file === 'apps/web/mixed.ts');
+  expect('lint: in an edited file only the new comment is reported, under unusual git diff settings too', mixed.length === 1 && mixed[0].line === 4);
+  write('apps/web/mixed.ts', 'export const a = 1;\n// legacy note\nexport const b = 2;\nexport const c = 3;\n');
   write('apps/web/page.ts', 'export const page = 1;\n// explain the page\n');
   const stopped = hook('stop_check.mjs', { cwd: repo, stop_hook_active: false });
   expect('stop check: a comment in new code keeps the agent working', stopped.code === 2 && stopped.err.includes('apps/web/page.ts') && stopped.err.includes('comment'));
@@ -287,9 +412,14 @@ function hooks(expect, folder) {
   expect('after edit: clean code passes', hook('after_edit.mjs', { tool_name: 'Write', cwd: repo, tool_input: { file_path: path.join(repo, 'apps/web/page.ts') } }).code === 0);
   expect('stop check: passes once the comment is gone', hook('stop_check.mjs', { cwd: repo, stop_hook_active: false }).code === 0);
 
+  write('apps/web/caf\u00e9.ts', 'export const cafe = 1;\n');
   git(['add', '-A']);
   git(['commit', '-q', '-m', 'feat(web): page (#12)']);
-  expect('lane check: a branch that stays in its lane passes', hw('lanecheck', 'origin/main', 'web/12_login_form').status === 0);
+  expect('lane check: a branch that stays in its lane passes, accented file names included', hw('lanecheck', 'origin/main', 'web/12_login_form').status === 0);
+  git(['mv', 'contracts/types.ts', 'apps/web/types.ts']);
+  git(['commit', '-q', '-m', 'refactor(web): move types (#12)']);
+  expect('lane check: moving a file out of another lane counts as touching that lane', hw('lanecheck', 'origin/main', 'web/12_login_form').status === 1);
+  git(['reset', '-q', '--hard', 'HEAD~1']);
   write('apps/api/route.ts', 'export const route = 1;\n');
   git(['add', '-A']);
   git(['commit', '-q', '-m', 'feat(web): route (#12)']);
@@ -305,6 +435,12 @@ function hooks(expect, folder) {
   };
   const phase = hw('phase', 'plan');
   expect('phase plan: refuses until the grill has written the spec', phase.status === 1 && `${phase.stdout}${phase.stderr}`.includes('docs/SPEC.md is missing'));
+  const taskTree = path.join(folder, 'task-tree');
+  git(['worktree', 'add', '-q', '-b', 'web/13_spec', taskTree]);
+  fs.mkdirSync(path.join(taskTree, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(taskTree, 'docs', 'SPEC.md'), '# SPEC\n\n## Open questions\n\n* Which store?\n');
+  const fromTree = spawnSync(process.execPath, [path.join(taskTree, 'hw', 'hw.mjs'), 'phase', 'plan'], { cwd: taskTree, encoding: 'utf8' });
+  expect("phase plan: run from a task worktree, it reads that worktree's spec", fromTree.status === 1 && `${fromTree.stdout}${fromTree.stderr}`.includes('Which store?'));
   fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'docs', 'features.json'), JSON.stringify([{ id: 'F1', title: 'Home', lane: 'web', acceptance: ['opens'], tests: ['home.test.ts'] }]));
   const unknownFeature = applyPlan([{ id: 'T1', title: 'Home', lane: 'web', feature: 'F9' }]);
@@ -318,6 +454,11 @@ function hooks(expect, folder) {
   expect('heartbeat: returns at once and records the beat', beat.code === 0 && fs.existsSync(path.join(repo, '.hw', 'hb', '12.json')));
   const failure = hook('stop_failure.mjs', { cwd: repo, hook_event_name: 'StopFailure', error: 'rate_limit', session_id: 's1' }, { HW_WORKER: 'builder' });
   expect('stop failure: records the limit event', failure.code === 0 && fs.readdirSync(path.join(repo, '.hw', 'events')).length === 1);
+  write('.env', 'TOKEN=x\n');
+  write('apps/web/done.ts', 'export const done = 1;\n');
+  const saved = commitAll(repo, 'feat(web): done (#12)');
+  const tracked = execFileSync('git', ['ls-files'], { cwd: repo, encoding: 'utf8' }).split('\n');
+  expect('commit all: a likely secret such as .env is left out and named', saved.committed && saved.leftOut.includes('.env') && !tracked.includes('.env') && tracked.includes('apps/web/done.ts'));
 }
 
 function codeFiles(folder) {
@@ -330,7 +471,8 @@ function codeFiles(folder) {
 
 function kitHygiene(expect) {
   const files = [...codeFiles(path.join(KIT, 'hw')), ...codeFiles(path.join(KIT, '.claude')), path.join(KIT, 'hw.sh')];
-  const found = files.flatMap((file) => checkSource({ file: path.relative(KIT, file), source: fs.readFileSync(file, 'utf8'), lines: null, rules: RULE_DEFAULTS }));
+  const { rules } = loadConfig(KIT);
+  const found = files.flatMap((file) => checkSource({ file: path.relative(KIT, file), source: fs.readFileSync(file, 'utf8'), lines: null, rules }));
   const first = found[0] ? `: ${found[0].file} line ${found[0].line}` : '';
   expect(`the kit's own code has no comments (${files.length} files checked)${first}`, files.length > 30 && found.length === 0);
   expect("the kit's config and lanes are valid", configProblems(loadConfig(KIT), loadLanes(KIT)).length === 0);
@@ -347,7 +489,7 @@ async function removeWhenUnlocked(folder) {
   }
 }
 
-const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, hooks, kitHygiene];
+const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, hooks, kitHygiene];
 
 export async function runSelftest() {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-selftest-'));

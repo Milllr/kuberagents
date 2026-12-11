@@ -1,5 +1,5 @@
 import { fail } from '../core/errors.mjs';
-import { mainCheckout, repoRoot } from '../core/git.mjs';
+import { baseRef, fastForwardDefault, fetchOrigin, mainCheckout, repoRoot } from '../core/git.mjs';
 
 export function say(text = '') {
   console.log(text);
@@ -27,4 +27,11 @@ export function checkoutRoot() {
 
 export function mainRoot() {
   return mainCheckout(process.cwd()) ?? fail('run this inside the repo');
+}
+
+export function catchUp(root) {
+  fetchOrigin(root);
+  const forwarded = fastForwardDefault(root);
+  if (!forwarded.ok) warn(`${root} could not catch up with ${baseRef(root)} (${forwarded.err}); using it as it is`);
+  return root;
 }

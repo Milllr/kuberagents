@@ -15,6 +15,6 @@ What to grill on: $ARGUMENTS. If that is empty, grill on docs/SPEC.md, or ask wh
 
 **Push on the hard parts.** What is risky, what depends on what, what we are assuming without saying it. Offer options we have not thought of and let us pick. When teammates disagree, say each position back in one line and ask them to choose; never choose for them.
 
-**Write it down as it settles.** Each decision goes into docs/DECISIONS.md as one line the moment it is made (`* time, decision, why, who decided`), so a dropped chat loses nothing. A question nobody can answer yet goes under "## Decided later" in docs/SPEC.md with who decides it, by when, and the default if nobody does. Nothing stays silently assumed.
+**Write it down as it settles.** Each decision goes into docs/DECISIONS.md as one line the moment it is made (`* time, decision, why, who decided`), so a dropped chat loses nothing. A question nobody can answer yet goes under "## Decided later" in docs/SPEC.md with who decides it, by when, and the default if nobody does. docs/SPEC.md belongs to the integrator lane: in any other lane, write the open question to docs/DECISIONS.md instead (`* time, open: question, who decides, by when, default`) and ask your human to have the integrator move it into the spec. Nothing stays silently assumed.
 
 **Done means the frontier is empty:** every branch visited, every fact looked up, every decision made or assigned. Then sum up what was decided in ten lines and ask us to confirm you understand exactly what to build. Do not write code or move on until we say yes.

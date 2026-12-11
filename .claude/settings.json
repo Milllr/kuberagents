@@ -52,7 +52,10 @@
       "Bash(git push origin HEAD:main)",
       "Bash(git reset --hard *)",
       "Bash(git clean *)",
-      "Bash(gh repo delete *)"
+      "Bash(gh repo delete *)",
+      "Bash(node hw done *)",
+      "Bash(node hw/hw.mjs done *)",
+      "Bash(./hw.sh done *)"
     ]
   },
   "hooks": {

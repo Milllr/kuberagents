@@ -5,7 +5,7 @@ import { readJSON } from '../core/files.mjs';
 import { GitHub } from '../core/github.mjs';
 import { laneNames, loadLanes } from '../core/lanes.mjs';
 import { LABELS } from '../core/tasks.mjs';
-import { bad, checkoutRoot, ok, say } from './output.mjs';
+import { bad, checkoutRoot, ok, say, warn } from './output.mjs';
 
 const KIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -24,9 +24,15 @@ function createLabels(github, root) {
 }
 
 function protectDefaultBranch(github) {
-  if (github.hasRuleset('main')) return ok('main ruleset already there');
+  if (github.hasRuleset('main')) {
+    ok('main ruleset already there');
+    return true;
+  }
   const ruleset = readJSON(path.join(KIT_ROOT, 'hw', 'ruleset.json'), null) ?? fail('hw/ruleset.json is missing or not valid JSON');
-  if (github.createRuleset(ruleset).ok) return ok('main ruleset with a merge queue');
+  if (github.createRuleset(ruleset).ok) {
+    ok('main ruleset with a merge queue');
+    return true;
+  }
   const withoutQueue = {
     ...ruleset,
     rules: ruleset.rules
@@ -35,23 +41,39 @@ function protectDefaultBranch(github) {
   };
   const fallback = github.createRuleset(withoutQueue);
   if (fallback.ok) {
-    return bad('no merge queue here (it needs a public repo owned by an organization). Applied a ruleset that requires up to date branches; the builder keeps waiting PRs up to date instead');
+    warn('no merge queue here (it needs a public repo owned by an organization). Applied a ruleset that requires up to date branches; the builder keeps waiting PRs up to date instead');
+    return true;
   }
   if (/upgrade|public/i.test(fallback.err)) {
-    return bad('GitHub will not enforce branch rules on this repo (a private repo on a free plan). Make it public or upgrade, then run node hw adopt again. Until then nothing stops a push to main');
+    bad('GitHub will not enforce branch rules on this repo (a private repo on a free plan). Make it public or upgrade, then run node hw adopt again. Until then nothing stops a push to main');
+    return false;
   }
-  return bad(`ruleset: ${fallback.err}`);
+  bad(`ruleset: ${fallback.err}`);
+  return false;
 }
 
 function configureRepository(github, root) {
+  let failures = 0;
   const merges = github.configureMerges();
   if (merges.ok) ok('merge settings: squash only, auto merge on, delete merged branches');
-  else bad(`merge settings: ${merges.err}`);
-  createLabels(github, root);
-  protectDefaultBranch(github);
+  else {
+    bad(`merge settings: ${merges.err}`);
+    failures += 1;
+  }
+  failures += createLabels(github, root);
+  if (!protectDefaultBranch(github)) failures += 1;
   const control = github.ensureControlIssue();
   if (control) ok(`control issue #${control.number}`);
-  else bad('control issue: could not create it');
+  else {
+    bad('control issue: could not create it');
+    failures += 1;
+  }
+  return failures;
+}
+
+function finish(failures, next) {
+  say(failures ? `\n${failures} step(s) failed. Fix them, then run node hw adopt inside a clone.` : `\n${next}`);
+  return failures ? EXIT.failed : EXIT.ok;
 }
 
 export const init = {
@@ -67,9 +89,7 @@ export const init = {
     say(`Creating ${repo} from template ${template} ...`);
     const created = new GitHub().call(['repo', 'create', repo, values.private ? '--private' : '--public', '--template', template], { timeout: 120_000 });
     if (!created.ok && !/already exists/i.test(created.err)) fail(created.err);
-    configureRepository(new GitHub({ repo }), KIT_ROOT);
-    say(`\nNext: gh repo clone ${repo}, then everyone runs node hw setup inside it.`);
-    return EXIT.ok;
+    return finish(configureRepository(new GitHub({ repo }), KIT_ROOT), `Next: gh repo clone ${repo}, then everyone runs node hw setup inside it.`);
   },
 };
 
@@ -84,9 +104,7 @@ export const adopt = {
     const name = github.repoName();
     if (!name.ok) fail(`could not tell which repo this is: ${name.err}`);
     say(`Setting up ${name.out} ...`);
-    configureRepository(github, root);
-    say('\nNext: everyone runs node hw setup inside their clone.');
-    return EXIT.ok;
+    return finish(configureRepository(github, root), 'Next: everyone runs node hw setup inside their clone.');
   },
 };
 

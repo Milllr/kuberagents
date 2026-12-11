@@ -6,7 +6,7 @@ import { MINIMUM_CLAUDE_VERSION, claudeVersion, locateClaude } from '../core/cla
 import { configProblems, loadConfig } from '../core/config.mjs';
 import { EXIT, HwError } from '../core/errors.mjs';
 import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/files.mjs';
-import { baseRef, checkpoint, defaultBranch, fetchOrigin, git, mainCheckout } from '../core/git.mjs';
+import { baseRef, checkpoint, defaultBranch, fastForwardDefault, fetchOrigin, git, mainCheckout } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
 import { laneNames, loadLanes } from '../core/lanes.mjs';
 import { pidAlive, run, versionAtLeast } from '../core/proc.mjs';
@@ -29,7 +29,8 @@ const SHEPHERD_INTERVAL_MS = 60_000;
 const BRANCH_UPDATE_INTERVAL_MS = 180_000;
 const TAKEN_BACK_GRACE_MS = 180_000;
 const OTHER_BUILDER_FRESH_MS = 10 * 60_000;
-const EMPTY_STATE = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0 };
+const EMPTY_STATE = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0, auditFailures: 0, auditRetryAt: 0 };
+const RETRIES_BEFORE_PEOPLE = 2;
 
 const HALT_REASONS = {
   limited: () => 'Claude reported a usage limit',
@@ -107,8 +108,8 @@ export class Builder {
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const holder = readJSON(file, null);
-      if (holder && holder.pid !== process.pid && pidAlive(holder.pid, holder.at)) {
-        throw new HwError(`the builder is already running on this machine (pid ${holder.pid})`);
+      if (!this.options.force && holder && holder.pid !== process.pid && pidAlive(holder.pid, holder.at)) {
+        throw new HwError(`the builder looks like it is already running on this machine (pid ${holder.pid}, from ${path.relative(this.root, file)}). If it is not, run node hw build --force.`);
       }
       writeJSONAtomic(file, JSON.parse(claim));
     }
@@ -200,6 +201,12 @@ export class Builder {
   }
 
   advance(task, result) {
+    if (task.stage === 'cifix' && this.head(task) === task.ciHead) {
+      const rerun = this.github.rerunFailed(task.branch, task.ciSha);
+      log(`${task.key}: the CI fix changed nothing, so the failed checks run again${rerun.ok ? '' : ` (rerun failed: ${rerun.err.split('\n')[0]})`}`);
+      task.stage = 'merging';
+      return this.save();
+    }
     const blockedNote = path.join(task.worktree, '.hw', 'blocked.md');
     if (WORK_STAGES.has(task.stage) && fs.existsSync(blockedNote)) {
       const why = readText(blockedNote).slice(0, 1500);
@@ -259,6 +266,17 @@ export class Builder {
     return this.retryLater(task, `ship failed: ${tail(5).replace(/\s+/g, ' ').trim() || `exit ${shipped.code}`}`);
   }
 
+  head(task) {
+    return git(['rev-parse', 'HEAD'], { cwd: task.worktree }).out;
+  }
+
+  mergeRound(task, stage, prompt) {
+    task.mergeRounds = (task.mergeRounds ?? 0) + 1;
+    if (task.mergeRounds > this.settings.maxAttempts) return this.block(task, `its PR still could not merge after ${task.mergeRounds - 1} rounds of fixes`);
+    task.stage = stage;
+    return this.launch(task, prompt, { resume: true });
+  }
+
   watchPullRequest(task) {
     const pulls = this.github.pullRequestsFor(task.branch);
     if (pulls === null) return;
@@ -277,23 +295,20 @@ export class Builder {
     if (pull.state === 'CLOSED') return this.block(task, 'its PR was closed without merging');
     const checks = (pull.statusCheckRollup ?? []).map((check) => check.conclusion || check.state);
     if (checks.some((state) => FAILED_CHECKS.has(state))) {
-      task.stage = 'cifix';
-      return this.launch(task, prompts.ciFailedPrompt(this.github.failedRunLog(task.branch)), { resume: true });
+      Object.assign(task, { ciHead: this.head(task), ciSha: pull.headRefOid });
+      return this.mergeRound(task, 'cifix', prompts.ciFailedPrompt(this.github.failedRunLog(task.branch, pull.headRefOid)));
     }
-    if (pull.mergeable === 'CONFLICTING') {
-      task.stage = 'conflict';
-      return this.launch(task, prompts.conflictPrompt('', this.base()), { resume: true });
-    }
+    if (pull.mergeable === 'CONFLICTING') return this.mergeRound(task, 'conflict', prompts.conflictPrompt('', this.base()));
     const green = checks.length > 0 && checks.every((state) => PASSED_CHECKS.has(state));
     if (!green || pull.autoMergeRequest) return;
     task.requeues = (task.requeues ?? 0) + 1;
     this.save();
     if (task.requeues > 2) {
       task.requeues = 0;
-      task.stage = 'conflict';
-      return this.launch(task, prompts.mergeQueuePrompt(this.base()), { resume: true });
+      return this.mergeRound(task, 'conflict', prompts.mergeQueuePrompt(this.base()));
     }
-    this.github.queue(pull.number);
+    const queued = this.github.queue(pull.number);
+    if (!queued.ok) log(`${task.key}: could not queue PR ${pull.number} (${queued.err.split('\n')[0]})`);
   }
 
   progress(task) {
@@ -311,17 +326,17 @@ export class Builder {
 
   forget(task, { removeWorktree }) {
     if (workerAlive(task)) stopWorker(task);
+    if (task.worktree) checkpoint(task.worktree, task.issue);
     if (removeWorktree) removeTaskWorktree(this.root, { path: task.worktree, branch: task.branch });
-    else checkpoint(task.worktree, task.issue);
     delete this.state.tasks[task.key];
   }
 
   stillOurs(task, meta) {
     if (!meta && task.stage !== 'merging') {
-      const issue = this.github.issue(task.issue);
-      if (!issue || issue.state !== 'CLOSED') return Boolean(issue);
-      log(`${task.key}: the issue was closed elsewhere; cleaning up`);
-      this.forget(task, { removeWorktree: true });
+      const { found, issue } = this.github.issueLookup(task.issue);
+      if (found && issue?.state !== 'CLOSED') return Boolean(issue);
+      log(`${task.key}: the issue was ${found ? 'closed elsewhere' : 'deleted or moved'}; its work is pushed and the task is let go`);
+      this.forget(task, { removeWorktree: found });
       return false;
     }
     if (meta && !meta.builder && task.stage !== 'merging' && Date.now() - (task.claimedAt ?? 0) > TAKEN_BACK_GRACE_MS) {
@@ -338,7 +353,12 @@ export class Builder {
       log(`#${meta.number}: ${claim.winner} claimed it first`);
       return false;
     }
-    this.github.editIssue(meta.number, { add: ['builder', STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked] });
+    const labelled = this.github.editIssue(meta.number, { add: ['builder', STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked] });
+    if (!labelled.ok) {
+      log(`#${meta.number}: GitHub did not take the labels (${labelled.err.split('\n')[0]}); letting it go for now`);
+      this.github.editIssue(meta.number, { unassign: ['@me'] });
+      return false;
+    }
     if (reason) {
       this.github.comment(meta.number, `The builder took this over: ${reason}. It continues from the pushed branch and any handoff notes. To take it back, run node hw new ${meta.number} --force.`);
     }
@@ -367,7 +387,7 @@ export class Builder {
       if (activity?.stalledAt) stalledAt.set(meta.number, activity.stalledAt);
     }
     let started = 0;
-    for (const { meta, reason } of takeovers(candidates, { heartbeats, stalledAt, owned, now: Date.now(), ...this.settings })) {
+    for (const { meta, reason } of takeovers(candidates, { heartbeats, stalledAt, owned, lanes: laneNames(loadLanes(this.root)), now: Date.now(), ...this.settings })) {
       if (started >= slots) break;
       if (this.start(meta, reason)) started += 1;
     }
@@ -385,7 +405,7 @@ export class Builder {
   }
 
   maybeAudit(open) {
-    if (this.state.audit) return;
+    if (this.state.audit || Date.now() < (this.state.auditRetryAt ?? 0)) return;
     const settings = this.settings;
     const todo = open.filter((meta) => !meta.control && !meta.human && meta.status === STATUS.todo);
     const peopleBusy = open.some((meta) => !meta.builder && !meta.human && ACTIVE_STATUSES.includes(meta.status));
@@ -444,18 +464,29 @@ export class Builder {
     }
     const report = result.outcome === 'success' ? result.result.structured_output : null;
     if (!report) {
-      log('audit ended without a result; it runs again later');
+      this.state.auditFailures = (this.state.auditFailures ?? 0) + 1;
+      const minutes = BACKOFF_MINUTES[Math.min(this.state.auditFailures - 1, BACKOFF_MINUTES.length - 1)];
+      this.state.auditRetryAt = Date.now() + minutes * 60e3;
+      log(`audit ended without a result; it runs again in ${minutes} min`);
       return 'retry';
     }
+    this.state.auditFailures = 0;
+    this.state.auditRetryAt = 0;
     const created = this.fileAuditIssues(report);
-    for (const number of report.retry ?? []) {
+    const blockedNow = new Map(open.filter((meta) => meta.status === STATUS.blocked && !meta.human).map((meta) => [meta.number, meta]));
+    for (const number of (report.retry ?? []).filter((candidate) => blockedNow.has(candidate))) {
       this.state.blockedRetries[number] = (this.state.blockedRetries[number] ?? 0) + 1;
-      if (this.state.blockedRetries[number] > 2) continue;
+      if (this.state.blockedRetries[number] > RETRIES_BEFORE_PEOPLE) {
+        this.github.editIssue(number, { add: ['human'] });
+        this.github.comment(number, `The builder tried this ${RETRIES_BEFORE_PEOPLE + 1} times and could not finish it, so it is now for a person. Read the notes above, then pick it up with node hw new ${number}.`);
+        continue;
+      }
       this.github.editIssue(number, { add: [STATUS.todo], remove: [STATUS.blocked, 'builder'], unassign: ['@me'] });
       this.github.comment(number, 'The audit thinks a new approach can work, so this is back on the board.');
     }
-    const dropped = new Set((report.drop ?? []).map((entry) => entry.number));
-    for (const entry of report.drop ?? []) this.github.closeIssue(entry.number, `Closed by the audit: ${entry.reason}`);
+    const drops = (report.drop ?? []).filter((entry) => blockedNow.has(entry.number));
+    const dropped = new Set(drops.map((entry) => entry.number));
+    for (const entry of drops) this.github.closeIssue(entry.number, `Closed by the audit: ${entry.reason}`);
     this.state.mergedSinceAudit = 0;
     const stillOpen = remainingWork(open).filter((meta) => !dropped.has(meta.number));
     this.state.cleanAudits = report.complete && created === 0 && stillOpen.length === 0 ? this.state.cleanAudits + 1 : 0;
@@ -537,7 +568,14 @@ export class Builder {
     log(updated.ok ? `PR #${behind.number} was behind ${this.base()}: updated its branch so it can merge` : `PR #${behind.number} is behind and could not be updated: ${updated.err}`);
   }
 
+  catchUp() {
+    fetchOrigin(this.root);
+    const forwarded = fastForwardDefault(this.root);
+    if (!forwarded.ok) log(`the main checkout could not catch up with ${baseRef(this.root)} (${forwarded.err}); config and lanes may be stale`);
+  }
+
   cycle() {
+    this.catchUp();
     this.config = loadConfig(this.root);
     const control = this.github.controlIssue();
     const labels = control?.labels ?? [];
@@ -603,6 +641,8 @@ export class Builder {
   }
 
   async run() {
+    this.catchUp();
+    this.config = loadConfig(this.root);
     const problems = this.preflight();
     if (problems.length) throw new HwError(`the builder cannot start:\n${problems.map((problem) => `  * ${problem}`).join('\n')}`);
     const unlock = this.lock();

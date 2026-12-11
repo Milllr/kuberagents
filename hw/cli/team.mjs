@@ -7,12 +7,19 @@ import { GitHub } from '../core/github.mjs';
 import { laneNames, loadLanes } from '../core/lanes.mjs';
 import { readinessProblems } from '../core/spec.mjs';
 import { CONTROL } from '../core/tasks.mjs';
-import { checkoutRoot, mainRoot, ok, say } from './output.mjs';
+import { catchUp, checkoutRoot, mainRoot, ok, say } from './output.mjs';
 
 const SESSION_BRIEF = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '.claude', 'hooks', 'session_brief.mjs');
 
 function controlIssue(github) {
   return github.ensureControlIssue() ?? fail('could not find or create the control issue');
+}
+
+function labelControl(github, change, done) {
+  const edited = github.editIssue(controlIssue(github).number, change);
+  if (!edited.ok) fail(`GitHub did not take the change, so nothing happened: ${edited.err}`);
+  ok(done);
+  return EXIT.ok;
 }
 
 export const phase = {
@@ -22,9 +29,10 @@ export const phase = {
   group: 'Plan and build',
   options: { force: { type: 'boolean' } },
   run({ positionals: [wanted], values }) {
-    const root = mainRoot();
+    const root = checkoutRoot();
     const github = new GitHub({ cwd: root });
     if (wanted && !CONTROL.phases.includes(wanted)) fail(`phase must be one of ${CONTROL.phases.join(', ')}`);
+    if (wanted && root === mainRoot()) catchUp(root);
     if (wanted && !values.force) {
       const problems = readinessProblems(wanted, { root, lanes: laneNames(loadLanes(root)), issues: () => github.allIssues() });
       if (problems.length) {
@@ -37,7 +45,8 @@ export const phase = {
       say(current.join(', ') || 'no phase label');
       return EXIT.ok;
     }
-    github.editIssue(control.number, { add: [`phase:${wanted}`], remove: current.filter((label) => label !== `phase:${wanted}`) });
+    const edited = github.editIssue(control.number, { add: [`phase:${wanted}`], remove: current.filter((label) => label !== `phase:${wanted}`) });
+    if (!edited.ok) fail(`GitHub did not take the change, so the phase is still ${current.join(', ') || 'unset'}: ${edited.err}`);
     github.comment(control.number, `Phase is now ${wanted}.`);
     ok(`phase:${wanted}`);
     return EXIT.ok;
@@ -52,9 +61,7 @@ export const pause = {
   options: { now: { type: 'boolean' } },
   run({ values }) {
     const github = new GitHub({ cwd: mainRoot() });
-    github.editIssue(controlIssue(github).number, { add: [values.now ? CONTROL.stop : CONTROL.paused] });
-    ok(values.now ? 'builder told to save work and stop now' : 'builder paused: it finishes current tasks and starts nothing new');
-    return EXIT.ok;
+    return labelControl(github, { add: [values.now ? CONTROL.stop : CONTROL.paused] }, values.now ? 'builder told to save work and stop now' : 'builder paused: it finishes current tasks and starts nothing new');
   },
 };
 
@@ -65,9 +72,7 @@ export const resume = {
   group: 'Plan and build',
   run() {
     const github = new GitHub({ cwd: mainRoot() });
-    github.editIssue(controlIssue(github).number, { remove: [CONTROL.paused, CONTROL.stop] });
-    ok('builder resumed: it picks up within a minute. If its laptop restarted, run node hw build there again');
-    return EXIT.ok;
+    return labelControl(github, { remove: [CONTROL.paused, CONTROL.stop] }, 'builder resumed: it picks up within a minute. If its laptop restarted, run node hw build there again');
   },
 };
 

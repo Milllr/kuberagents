@@ -1,0 +1,23 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { launchSpec } from '../core/proc.mjs';
+
+const BEAT_MS = 15_000;
+const [aliveFile, logFile, request] = process.argv.slice(2);
+const { file, args } = JSON.parse(request);
+
+const beat = () => fs.writeFileSync(aliveFile, String(Date.now()));
+beat();
+const timer = setInterval(beat, BEAT_MS);
+
+const finish = (code) => {
+  clearInterval(timer);
+  fs.rmSync(aliveFile, { force: true });
+  process.exit(code ?? 1);
+};
+
+const output = fs.openSync(logFile, 'a');
+const launch = launchSpec(file, args);
+const child = spawn(launch.command, launch.args, { stdio: ['inherit', output, output], windowsHide: true, windowsVerbatimArguments: launch.verbatim });
+child.on('error', () => finish(1));
+child.on('exit', (code) => finish(code));

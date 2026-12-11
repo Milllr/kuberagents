@@ -6,6 +6,7 @@ import { git, mergeBase } from './git.mjs';
 import { matchesAny } from './lanes.mjs';
 
 const MAX_FILE_BYTES = 1_000_000;
+const DIFF_FORMAT = ['-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/'];
 
 const COMMENT_ADVICE = [
   'Comments are not allowed in code here (rules.comments in hw/config.json). Delete each one.',
@@ -39,18 +40,33 @@ function unquotePath(raw) {
 export function addedLines(diffText) {
   const files = new Map();
   let current = null;
+  let inHunk = false;
+  let next = 0;
   for (const line of diffText.split('\n')) {
-    if (line.startsWith('+++ ')) {
-      const target = unquotePath(line.slice(4).replace(/\t$/, ''));
-      current = target === '/dev/null' ? null : target.replace(/^b\//, '');
-      if (current && !files.has(current)) files.set(current, new Set());
+    if (line.startsWith('diff --git ')) {
+      current = null;
+      inHunk = false;
       continue;
     }
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (hunk && current) {
-      const start = Number(hunk[1]);
-      const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
-      for (let offset = 0; offset < count; offset++) files.get(current).add(start + offset);
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      inHunk = true;
+      next = Number(hunk[1]);
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith('+++ ')) {
+        const target = unquotePath(line.slice(4).replace(/\t$/, ''));
+        current = target === '/dev/null' ? null : target.replace(/^b\//, '');
+        if (current && !files.has(current)) files.set(current, new Set());
+      }
+      continue;
+    }
+    if (line.startsWith('+')) {
+      files.get(current)?.add(next);
+      next += 1;
+    } else if (line.startsWith(' ')) {
+      next += 1;
     }
   }
   return files;
@@ -63,7 +79,7 @@ function untrackedFiles(root) {
 
 function changedLines(root, base) {
   const anchor = base ? (mergeBase(root, base) ?? base) : 'HEAD';
-  const diff = git(['-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '-M', '--diff-filter=AMR', anchor, '--'], { cwd: root, timeout: 120_000 });
+  const diff = git([...DIFF_FORMAT, '-M', '--diff-filter=AMR', anchor, '--'], { cwd: root, timeout: 120_000 });
   if (!diff.ok) return { ok: false, error: diff.err || `git diff ${anchor} failed` };
   const files = addedLines(diff.out);
   for (const file of untrackedFiles(root)) files.set(file, null);
@@ -91,10 +107,10 @@ function touches(lines, start, end) {
 }
 
 export function checkSource({ file, source, lines, rules, bans = compileBans(rules.bans ?? []) }) {
-  if (isGenerated(source) || looksBinary(source)) return [];
+  if (looksBinary(source)) return [];
   const violations = [];
   const language = languageOf(file);
-  if (rules.comments && language) {
+  if (rules.comments && language && !isGenerated(source)) {
     const allowed = (rules.allowComments ?? []).map((pattern) => new RegExp(pattern));
     for (const comment of findComments(source, language)) {
       if (isDirective(comment.text) || allowed.some((pattern) => pattern.test(comment.text))) continue;
@@ -147,7 +163,7 @@ export function lintFile(root, file, base) {
   let lines = null;
   if (git(['ls-files', '--error-unmatch', '--', file], { cwd: root }).ok) {
     const anchor = base ? (mergeBase(root, base) ?? base) : 'HEAD';
-    const diff = git(['-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', anchor, '--', file], { cwd: root });
+    const diff = git([...DIFF_FORMAT, anchor, '--', file], { cwd: root });
     if (!diff.ok) return [];
     lines = addedLines(diff.out).get(file) ?? new Set();
     if (lines.size === 0) return [];

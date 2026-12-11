@@ -17,6 +17,7 @@ runHook((input) => {
   const base = baseRef(workspace.root);
   if (!changedSinceBase(workspace.root, base)) return 0;
   const lint = lintRepository(workspace.root, { base });
+  if (lint.problems.length) return giveFeedback(`node hw lint could not run, so the code rules were not checked:\n${describeLint(lint)}\n\nTell your human; hw/config.json belongs to the integrator.`);
   if (lint.violations.length) return giveFeedback(`${describeLint(lint)}\n\nFix these before you stop.`);
   const { quickCheck } = loadConfig(workspace.root);
   if (!quickCheck) return 0;

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { readJSON } from './files.mjs';
+import { readSettingsJSON } from './files.mjs';
 
 export const COMMAND_KEYS = ['setup', 'check', 'quickCheck', 'dev'];
 
@@ -37,7 +37,7 @@ export function configFile(root) {
 }
 
 export function loadConfig(root) {
-  const raw = readJSON(configFile(root), {});
+  const raw = readSettingsJSON(configFile(root), {});
   return {
     ...TOP_DEFAULTS,
     ...raw,
@@ -55,6 +55,10 @@ function compiles(pattern, flags = '') {
   }
 }
 
+function isTextList(value) {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+}
+
 export function configProblems(config, lanes) {
   const problems = [];
   for (const key of [...COMMAND_KEYS, 'format']) {
@@ -62,6 +66,9 @@ export function configProblems(config, lanes) {
   }
   if (typeof config.format === 'string' && config.format && !config.format.includes('{file}')) {
     problems.push('hw/config.json: "format" must contain {file} where the edited file goes');
+  }
+  if (typeof config.format === 'string' && /["']\{file\}["']/.test(config.format)) {
+    problems.push('hw/config.json: write {file} in "format" without quotes; hw quotes the path itself');
   }
   for (const [key, fallback] of Object.entries(BUILDER_DEFAULTS)) {
     if (typeof config.builder[key] !== typeof fallback) problems.push(`hw/config.json: builder.${key} must be a ${typeof fallback}`);
@@ -71,10 +78,13 @@ export function configProblems(config, lanes) {
     problems.push('hw/config.json: builder.permissionMode must be auto, acceptEdits, dontAsk or bypassPermissions');
   }
   if (typeof config.rules.comments !== 'boolean') problems.push('hw/config.json: rules.comments must be true or false');
-  for (const pattern of config.rules.allowComments ?? []) {
+  if (!isTextList(config.rules.allowComments)) problems.push('hw/config.json: rules.allowComments must be a list of patterns');
+  if (!isTextList(config.rules.ignore)) problems.push('hw/config.json: rules.ignore must be a list of globs');
+  if (!Array.isArray(config.rules.bans)) problems.push('hw/config.json: rules.bans must be a list');
+  for (const pattern of isTextList(config.rules.allowComments) ? config.rules.allowComments : []) {
     if (!compiles(pattern)) problems.push(`hw/config.json: rules.allowComments has an invalid pattern: ${pattern}`);
   }
-  for (const [index, ban] of (config.rules.bans ?? []).entries()) {
+  for (const [index, ban] of (Array.isArray(config.rules.bans) ? config.rules.bans : []).entries()) {
     if (!ban || typeof ban.pattern !== 'string' || !compiles(ban.pattern, ban.flags)) problems.push(`hw/config.json: rules.bans[${index}].pattern is not a valid regular expression`);
     if (ban?.files !== undefined && !Array.isArray(ban.files)) problems.push(`hw/config.json: rules.bans[${index}].files must be a list of globs`);
     if (!ban || typeof ban.message !== 'string' || !ban.message.trim()) problems.push(`hw/config.json: rules.bans[${index}] needs a message that tells the agent what to do instead`);

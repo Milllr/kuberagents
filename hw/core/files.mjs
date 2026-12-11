@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { HwError } from './errors.mjs';
 import { sleepSync } from './proc.mjs';
 
 const BUSY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -12,11 +13,29 @@ export function readText(file, fallback = '') {
   }
 }
 
+function parseJSON(text) {
+  return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+}
+
 export function readJSON(file, fallback) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parseJSON(fs.readFileSync(file, 'utf8'));
   } catch {
     return fallback;
+  }
+}
+
+export function readSettingsJSON(file, fallback) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return fallback;
+  }
+  try {
+    return parseJSON(text);
+  } catch (error) {
+    throw new HwError(`${path.basename(path.dirname(file))}/${path.basename(file)} is not valid JSON (${error.message}). Fix it before anything else: every check reads it.`);
   }
 }
 

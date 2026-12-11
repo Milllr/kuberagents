@@ -258,8 +258,9 @@ export class Builder {
       return this.launch(task, prompts.checkFailedPrompt(tail(120)), { resume: true });
     }
     if (shipped.code === EXIT.conflict) {
-      log(`${task.key}: the rebase before shipping hit a conflict`);
-      return this.mergeRound(task, 'conflict', prompts.conflictPrompt(tail(40), this.base()));
+      const onto = /CONFLICT rebasing on (\S+):/.exec(shipped.out)?.[1] ?? `origin/${this.base()}`;
+      log(`${task.key}: rebasing on ${onto} before shipping hit a conflict`);
+      return this.mergeRound(task, 'conflict', prompts.conflictPrompt(tail(40), onto));
     }
     task.stage = 'ship';
     return this.retryLater(task, `ship failed: ${tail(5).replace(/\s+/g, ' ').trim() || `exit ${shipped.code}`}`);
@@ -297,7 +298,7 @@ export class Builder {
       Object.assign(task, { ciHead: this.head(task), ciSha: pull.headRefOid });
       return this.mergeRound(task, 'cifix', prompts.ciFailedPrompt(this.github.failedRunLog(task.branch, pull.headRefOid)));
     }
-    if (pull.mergeable === 'CONFLICTING') return this.mergeRound(task, 'conflict', prompts.conflictPrompt('', this.base()));
+    if (pull.mergeable === 'CONFLICTING') return this.mergeRound(task, 'conflict', prompts.conflictPrompt('', `origin/${this.base()}`));
     const green = checks.length > 0 && checks.every((state) => PASSED_CHECKS.has(state));
     if (!green || pull.autoMergeRequest) return;
     task.requeues = (task.requeues ?? 0) + 1;

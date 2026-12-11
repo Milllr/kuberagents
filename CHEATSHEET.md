@@ -5,26 +5,26 @@
 ## The three phases
 
 1. **Spec:** everyone at one screen, `/spec <idea>`. Brainstorm the whole app until the mockups and features look right.
-2. **Plan:** `/plan`, approve the task graph, then `hw phase build`.
-3. **Build:** `hw build` on the laptop that stays plugged in. Everyone else runs `hw next`.
+2. **Plan:** `/plan`, approve the task graph, then `node hw phase build`.
+3. **Build:** `node hw build` on the laptop that stays plugged in. Everyone else runs `node hw next`.
 
 ## Working a task
 
-1. `.\hw next` (or `.\hw new 12`) from the main checkout
+1. `node hw next` (or `node hw new 12`) from the main checkout
 2. Read the plan, push back, approve. Claude posts it on the issue and builds.
-3. "use the reviewer agent", then `/ship`
-4. After it merges: `.\hw done 12`, then `.\hw next`
+3. "use the reviewer agent", then `/ship` (it runs `node hw lint` and the check first)
+4. After it merges: `node hw done 12`, then `node hw next`
 
 ## Stopping
 
 | Situation | Do this |
 | --- | --- |
-| Going to sleep or leaving | `/handoff`, then `.\hw release 12` |
-| Out of usage | Nothing; the builder takes over in 5 minutes. Or `.\hw release 12` |
-| Came back after a stall | `.\hw keep 12` |
-| Pause the builder | `.\hw pause` (finish current work) or `.\hw pause --now` |
-| Resume the builder | `.\hw resume`; if its laptop restarted, run `.\hw build` there again |
-| Builder hit a usage limit | Use a reset, then `.\hw resume` |
+| Going to sleep or leaving | `/handoff`, then `node hw release 12` |
+| Out of usage | Nothing; the builder takes over in 5 minutes. Or `node hw release 12` |
+| Came back after a stall | `node hw keep 12` |
+| Pause the builder | `node hw pause` (finish current work) or `node hw pause --now` |
+| Resume the builder | `node hw resume`; if its laptop restarted, run `node hw build` there again |
+| Builder hit a usage limit | Wait for the reset (or use one), then `node hw resume` |
 
 From a phone: add or remove `builder:paused` or `builder:stop` on the pinned `hw control` issue.
 
@@ -35,12 +35,12 @@ From a phone: add or remove `builder:paused` or `builder:stop` on the pinned `hw
 | Brief says contracts changed | `/sync` |
 | Queue kicked your PR back | Same session: `/sync`, fix, `/ship` |
 | Need a file outside your lane | Stop and say so; or `/contract` for a shape |
-| Claude made a mistake you corrected | One line under Gotchas in CLAUDE.md |
+| Claude made a mistake you corrected | Make it a check: a ban in hw/config.json `rules.bans` or a test. If it cannot be checked, one line under Gotchas in CLAUDE.md |
 
 ## Useful commands
 
-* `.\hw status` your worktrees, issues, PRs, main CI
-* `.\hw build status` what the builder is doing (on its laptop)
+* `node hw status` your worktrees, issues, PRs, main CI
+* `node hw build status` what the builder is doing (on its laptop)
 * `/standup` every 3 hours
 * `/usage` your plan limits
 
@@ -48,5 +48,5 @@ From a phone: add or remove `builder:paused` or `builder:stop` on the pinned `hw
 
 /plan fills this in once the stack is picked: how to run one part, what CI runs, where keys live.
 
-* `.\hw next` gives you the best ready task. Tasks labelled `human` (hardware, logins) come first; add `--code` to skip them, `--lane web` to stay in one lane.
+* `node hw next` gives you the best ready task. Tasks labelled `human` (hardware, logins) come first; add `--code` to skip them, `--lane web` to stay in one lane.
 * Never type a key into a file or a chat.

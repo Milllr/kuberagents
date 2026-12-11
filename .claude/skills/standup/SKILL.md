@@ -7,7 +7,7 @@ argument-hint: "[hours, default 3]"
 
 Argument: $ARGUMENTS
 
-1. Run `node hw/hw.mjs standup --hours <n>`, where n is the argument above, or 3 if it is empty.
+1. Run `node hw standup --hours <n>`, where n is the argument above, or 3 if it is empty.
 2. Read docs/SPEC.md's demo section, the open issues labelled `demo`, and the builder's status comment on the `hw control` issue (`gh issue list --label hw:control`, then `gh issue view <n> --comments`).
 3. Reply in at most 12 lines, no tables:
    * Shipped since last standup (PR titles).

@@ -15,4 +15,4 @@ Use exactly these headings, short and factual:
 * **How to run it**: the commands, the port, and any env values needed.
 * **Next step**: the single most useful thing to do next.
 
-If blocked, also run `gh issue edit <issue> --add-label status:blocked`. If your human is stopping for now (sleep, out of usage, leaving), run `node hw/hw.mjs release <issue>` after posting the note: it pushes the work and hands the issue to the builder. Then stop and tell your human the note is posted.
+If blocked, also run `gh issue edit <issue> --add-label status:blocked`. If your human is stopping for now (sleep, out of usage, leaving), run `node hw release <issue>` after posting the note: it pushes the work and hands the issue to the builder. Then stop and tell your human the note is posted.

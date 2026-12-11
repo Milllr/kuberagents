@@ -18,9 +18,16 @@
     "pollSeconds": 45,
     "model": "",
     "reviewModel": "",
+    "permissionMode": "auto",
     "takeover": true,
     "keepAwake": true,
     "checkpointMinutes": 10,
     "idleAuditMinutes": 5
+  },
+  "rules": {
+    "comments": true,
+    "allowComments": [],
+    "ignore": ["docs/**", "**/migrations/**", "**/vendor/**", "**/generated/**", "**/*.min.*"],
+    "bans": []
   }
 }

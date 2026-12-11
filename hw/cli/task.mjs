@@ -1,0 +1,298 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { locateClaude } from '../core/claude.mjs';
+import { loadConfig } from '../core/config.mjs';
+import { EXIT, HwError, fail, usage } from '../core/errors.mjs';
+import { readText } from '../core/files.mjs';
+import { baseRef, commitAll, currentBranch, defaultBranch, fetchOrigin, git, isDefaultBranch, issueFromBranch, mergeBase, pushBranch } from '../core/git.mjs';
+import { GitHub } from '../core/github.mjs';
+import { laneFromBranch, laneNames, loadLanes } from '../core/lanes.mjs';
+import { launchSpec, runShell } from '../core/proc.mjs';
+import { describeLint, lintRepository } from '../core/rules.mjs';
+import { startable } from '../core/schedule.mjs';
+import { ACTIVE_STATUSES, MARKERS, STATUS, issueMeta } from '../core/tasks.mjs';
+import { findWorktree, openTaskWorktree, removeTaskWorktree } from '../core/worktree.mjs';
+import { bad, checkoutRoot, mainRoot, ok, say, tail } from './output.mjs';
+
+class ClaimLost extends HwError {}
+
+function planModePrompt(issue, lane) {
+  return [
+    `You are on issue ${issue} in lane ${lane}. Read the issue and its comments with gh issue view ${issue} --comments, then read the contracts and files it touches.`,
+    'Present a short plan: the files you will change, the contract shapes you will use, and how you will verify each acceptance step.',
+    `After I approve, first post the plan to the issue with gh issue comment ${issue}, then build in small commits. Write no comments in code: node hw lint checks every change.`,
+  ].join(' ');
+}
+
+function openClaude(root, worktreeName, { lane, issue }) {
+  const claude = locateClaude() ?? fail('Claude Code is not on PATH. Install it, then run node hw setup.');
+  const spec = launchSpec(claude.file, [...claude.prefix, '--worktree', worktreeName, '--permission-mode', 'plan', planModePrompt(issue, lane)]);
+  say(`\nOpening Claude in ${worktreeName} (plan mode) ...\n`);
+  const opened = spawnSync(spec.command, spec.args, { cwd: root, stdio: 'inherit', windowsVerbatimArguments: spec.verbatim, env: { ...process.env, HW_LANE: lane, HW_ISSUE: String(issue) } });
+  return opened.status ?? EXIT.ok;
+}
+
+function openTask({ root, github, number, lane, force, launchClaude }) {
+  const issue = github.issue(number) ?? fail(`could not read issue #${number}`);
+  if (issue.state !== 'OPEN') fail(`issue #${number} is ${issue.state.toLowerCase()}`);
+  const meta = issueMeta(issue);
+  const others = meta.assignees.filter((login) => login !== github.login());
+  if (others.length && !force) fail(`issue #${number} is already claimed by ${others.join(', ')}. Pick another, or pass --force after you agree.`);
+  if (meta.builder && !force) fail(`the builder is working on #${number}. Pick another with node hw next, or pass --force to take it back (the builder stops its worker).`);
+  const laneName = lane ?? meta.lane;
+  const lanes = loadLanes(root);
+  if (!laneName) fail(`issue #${number} has no lane:<name> label; add one or pass --lane`);
+  if (!lanes.lanes[laneName]) fail(`unknown lane "${laneName}". Lanes: ${laneNames(lanes).join(', ')}`);
+  const claim = github.claim(number, { unassign: force ? others : [] });
+  if (!claim.won) throw new ClaimLost(`${claim.winner} claimed #${number} a moment earlier`);
+  github.editIssue(number, { add: [STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked, ...(meta.builder ? ['builder'] : [])] });
+  ok(`issue #${number} claimed`);
+  say('Fetching origin ...');
+  const config = loadConfig(root);
+  const worktree = openTaskWorktree({ root, config, lane: laneName, issue: number, title: meta.title });
+  if (!worktree.ok) {
+    github.editIssue(number, { add: [STATUS.todo], remove: [STATUS.doing], unassign: ['@me'] });
+    fail(`git worktree add failed: ${worktree.error}`);
+  }
+  if (!worktree.created) ok(`worktree ${worktree.name} already exists; resuming it`);
+  else ok(`worktree .claude/worktrees/${worktree.name} on ${worktree.branch}${worktree.continued ? ' (continuing pushed work)' : ''}`);
+  for (const file of worktree.copied ?? []) ok(`copied ${file}`);
+  if (worktree.port) ok(`dev port ${worktree.port} written to .env.local`);
+  if (worktree.created && config.setup) {
+    say(`Running setup: ${config.setup}`);
+    if (runShell(config.setup, { cwd: worktree.path, inherit: true }).ok) ok('setup');
+    else bad('setup failed; the agent can retry it with node hw run setup');
+  }
+  if (!launchClaude) {
+    say(`\nWorktree ready: ${worktree.path}\nStart Claude there with: claude --worktree ${worktree.name}`);
+    return EXIT.ok;
+  }
+  return openClaude(root, worktree.name, { lane: laneName, issue: number });
+}
+
+function pullRequestBody(root, issue) {
+  const written = readText(path.join(root, '.hw', 'pr-body.md'));
+  const closes = issue && !new RegExp(`(close[sd]?|fix(e[sd])?|resolve[sd]?) #${issue}\\b`, 'i').test(written) ? `Closes #${issue}\n\n` : '';
+  return `${closes}${written}`.trim() || 'No description.';
+}
+
+function passesGates(root, config, { skipCheck }) {
+  const lint = lintRepository(root, { base: baseRef(root) });
+  if (!lint.ok) {
+    say(`CHECK FAILED: node hw lint\n${describeLint(lint)}`);
+    return false;
+  }
+  if (!config.check || skipCheck) return true;
+  const checked = runShell(config.check, { cwd: root, timeout: 1_500_000 });
+  if (checked.ok) return true;
+  say(`CHECK FAILED: ${config.check}\n${tail(checked.out, 150)}`);
+  return false;
+}
+
+export const newTask = {
+  name: 'new',
+  usage: 'new <issue> [--lane <lane>] [--force] [--no-claude]',
+  summary: 'claim an issue, give it a worktree off main and open Claude in plan mode',
+  group: 'Work on a task',
+  options: { lane: { type: 'string' }, force: { type: 'boolean' }, 'no-claude': { type: 'boolean' } },
+  run({ positionals: [issue], values }) {
+    if (!/^\d+$/.test(issue ?? '')) usage(this.usage);
+    const root = mainRoot();
+    return openTask({ root, github: new GitHub({ cwd: root }), number: Number(issue), lane: values.lane, force: values.force, launchClaude: !values['no-claude'] });
+  },
+};
+
+export const next = {
+  name: 'next',
+  usage: 'next [--lane <lane>] [--code] [--no-claude]',
+  summary: 'claim the best ready task and open it; tasks that need a person come first',
+  group: 'Work on a task',
+  options: { lane: { type: 'string' }, code: { type: 'boolean' }, 'no-claude': { type: 'boolean' } },
+  run({ values }) {
+    const root = mainRoot();
+    const github = new GitHub({ cwd: root });
+    const open = (github.openIssues() ?? fail('GitHub did not answer; try again')).map(issueMeta);
+    const lanes = laneNames(loadLanes(root)).filter((lane) => !values.lane || lane === values.lane);
+    const perLane = loadConfig(root).builder.perLane + 1;
+    const active = open.filter((meta) => ACTIVE_STATUSES.includes(meta.status));
+    const ask = (audience) => startable(open, active, lanes, { slots: 5, perLane, audience });
+    const ranked = values.code ? ask('exclude') : [...ask('only'), ...ask('include')];
+    const candidates = [...new Map(ranked.map((meta) => [meta.number, meta])).values()];
+    for (const meta of candidates) {
+      say(`Next up: #${meta.number} ${meta.title} [${meta.lane}]`);
+      try {
+        return openTask({ root, github, number: meta.number, force: false, launchClaude: !values['no-claude'] });
+      } catch (error) {
+        if (!(error instanceof ClaimLost)) throw error;
+        say(`${error.message}; trying the next one.`);
+      }
+    }
+    say('Nothing is ready right now: everything open is claimed or waiting on dependencies.');
+    return EXIT.ok;
+  },
+};
+
+export const sync = {
+  name: 'sync',
+  usage: 'sync',
+  summary: 'fetch and rebase this task worktree on main',
+  group: 'Work on a task',
+  run() {
+    const root = checkoutRoot();
+    const branch = currentBranch(root);
+    if (isDefaultBranch(branch, root)) fail('sync runs inside a task worktree, not on the default branch');
+    const fetched = fetchOrigin(root);
+    if (!fetched.ok) fail(fetched.err);
+    const base = baseRef(root);
+    if (git(['rebase', '--autostash', base], { cwd: root, timeout: 300_000 }).ok) {
+      ok(`rebased ${branch} on ${base}`);
+      return EXIT.ok;
+    }
+    const conflicts = git(['diff', '--name-only', '--diff-filter=U'], { cwd: root }).out;
+    say(`Rebase stopped on conflicts:\n${conflicts}\nAsk Claude to run /sync to resolve them, or run git rebase --abort.`);
+    return EXIT.failed;
+  },
+};
+
+export const done = {
+  name: 'done',
+  usage: 'done <worktree|issue> [--force]',
+  summary: 'remove a merged task worktree and its local branch',
+  group: 'Work on a task',
+  options: { force: { type: 'boolean' } },
+  run({ positionals: [key], values }) {
+    if (!key) usage(this.usage);
+    const root = mainRoot();
+    const worktree = findWorktree(root, key) ?? fail(`no worktree matches ${key}`);
+    const branch = currentBranch(worktree.path);
+    if (!values.force) {
+      const state = new GitHub({ cwd: root }).call(['pr', 'view', branch, '--json', 'state', '--jq', '.state']).out;
+      if (state !== 'MERGED') fail(`the PR for ${branch} is ${state || 'not found'}; pass --force to remove it anyway`);
+    }
+    const removed = removeTaskWorktree(root, { path: worktree.path, branch });
+    if (!removed.ok) fail(removed.err);
+    ok(`removed ${worktree.name} and ${branch}`);
+    return EXIT.ok;
+  },
+};
+
+export const release = {
+  name: 'release',
+  usage: 'release <issue> [--reason <text>]',
+  summary: 'push your work and hand the issue to the builder now',
+  group: 'Work on a task',
+  options: { reason: { type: 'string' } },
+  run({ positionals: [issue], values }) {
+    if (!/^\d+$/.test(issue ?? '')) usage(this.usage);
+    const root = mainRoot();
+    const github = new GitHub({ cwd: root });
+    const worktree = findWorktree(root, issue);
+    if (worktree) {
+      commitAll(worktree.path, `wip: handing off (#${issue})`);
+      if (pushBranch(worktree.path, 60_000).ok) ok('work pushed');
+      else bad('could not push the branch; the builder starts from what is on GitHub');
+    }
+    github.editIssue(Number(issue), { add: [STATUS.stalled], remove: [STATUS.doing], unassign: ['@me'] });
+    const why = values.reason ? `: ${values.reason}` : '';
+    github.comment(Number(issue), `${MARKERS.stalled}\nReleased by ${github.login()}${why}. The builder continues from the pushed branch and the notes on this issue.`);
+    ok(`#${issue} released to the builder`);
+    return EXIT.ok;
+  },
+};
+
+export const keep = {
+  name: 'keep',
+  usage: 'keep <issue>',
+  summary: 'you are back: cancel a pending takeover of your issue',
+  group: 'Work on a task',
+  run({ positionals: [issue] }) {
+    if (!/^\d+$/.test(issue ?? '')) usage(this.usage);
+    const root = mainRoot();
+    const github = new GitHub({ cwd: root });
+    github.editIssue(Number(issue), { add: [STATUS.doing], remove: [STATUS.stalled], assign: ['@me'] });
+    github.upsertMarkedComment(Number(issue), MARKERS.heartbeat, `Last heartbeat at ${new Date().toISOString()} from ${github.login()} (human)`);
+    ok(`#${issue} is yours again`);
+    return EXIT.ok;
+  },
+};
+
+export const ship = {
+  name: 'ship',
+  usage: 'ship [--hold]',
+  summary: 'lint, check, rebase, push, open the PR and queue it (used by /ship and the builder)',
+  group: 'Work on a task',
+  options: { hold: { type: 'boolean' }, issue: { type: 'string' }, requeue: { type: 'boolean' }, 'skip-check': { type: 'boolean' } },
+  run({ values }) {
+    const root = checkoutRoot();
+    const branch = currentBranch(root);
+    if (isDefaultBranch(branch, root)) fail('ship runs on a task branch, not the default branch');
+    const github = new GitHub({ cwd: root });
+    if (values.requeue) {
+      const pull = github.openPullRequestFor(branch);
+      if (pull) github.queue(pull.number);
+      return EXIT.ok;
+    }
+    const lane = laneFromBranch(branch, loadLanes(root)) ?? 'integrator';
+    const issue = Number(values.issue) || issueFromBranch(branch);
+    const config = loadConfig(root);
+    const gates = { skipCheck: Boolean(values['skip-check']) };
+    if (!passesGates(root, config, gates)) return EXIT.checkFailed;
+    commitAll(root, issue ? `chore(${lane}): finish #${issue}` : `chore(${lane}): finish ${branch}`);
+    fetchOrigin(root);
+    const base = baseRef(root);
+    const before = mergeBase(root, base);
+    if (!git(['rebase', '--autostash', base], { cwd: root, timeout: 300_000 }).ok) {
+      const conflicts = git(['diff', '--name-only', '--diff-filter=U'], { cwd: root }).out;
+      git(['rebase', '--abort'], { cwd: root });
+      say(`CONFLICT rebasing on ${base}:\n${conflicts}`);
+      return EXIT.conflict;
+    }
+    if (mergeBase(root, base) !== before && !passesGates(root, config, gates)) return EXIT.checkFailed;
+    const pushed = pushBranch(root);
+    if (!pushed.ok) {
+      say(`PUSH FAILED: ${pushed.err}`);
+      return EXIT.pushFailed;
+    }
+    const body = pullRequestBody(root, issue);
+    let pull = github.openPullRequestFor(branch);
+    if (pull) {
+      if (fs.existsSync(path.join(root, '.hw', 'pr-body.md'))) github.updatePullRequestBody(pull.number, body);
+    } else {
+      const info = issue ? github.issue(issue) : null;
+      const title = `feat(${lane}): ${info?.title ?? branch}${issue ? ` (#${issue})` : ''}`;
+      const touchesContracts = Boolean(git(['diff', '--name-only', `${base}...HEAD`, '--', 'contracts'], { cwd: root }).out);
+      const labels = [...(touchesContracts ? ['contract'] : []), ...(values.hold ? ['hold'] : [])];
+      let created = github.createPullRequest({ branch, title, body, labels });
+      if (!created.ok && labels.length) created = github.createPullRequest({ branch, title, body });
+      if (!created.ok) {
+        say(`PR FAILED: ${created.err}`);
+        return EXIT.pushFailed;
+      }
+      pull = github.openPullRequestFor(branch) ?? { url: created.out.trim() };
+    }
+    if (!values.hold && pull.number) github.queue(pull.number);
+    if (issue) github.editIssue(issue, { add: [STATUS.review], remove: [STATUS.doing] });
+    say(pull.url ?? 'PR opened');
+    return EXIT.ok;
+  },
+};
+
+export const status = {
+  name: 'status',
+  usage: 'status',
+  summary: "your worktrees, issues and PRs, and main's CI",
+  group: 'See the team',
+  run() {
+    const root = mainRoot();
+    const github = new GitHub({ cwd: root });
+    say(git(['worktree', 'list'], { cwd: root }).out);
+    say('\nMy open issues:');
+    say(github.call(['issue', 'list', '--assignee', '@me', '--state', 'open']).out || '  none');
+    say('\nMy open PRs:');
+    say(github.call(['pr', 'list', '--author', '@me']).out || '  none');
+    say(`\nLatest CI on ${defaultBranch(root)}:`);
+    say(github.call(['run', 'list', '--branch', defaultBranch(root), '--limit', '1']).out || '  no runs yet');
+    return EXIT.ok;
+  },
+};

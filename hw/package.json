@@ -1,0 +1,8 @@
+{
+  "name": "hw",
+  "private": true,
+  "main": "hw.mjs",
+  "engines": {
+    "node": ">=22"
+  }
+}

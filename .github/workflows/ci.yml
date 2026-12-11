@@ -6,34 +6,47 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 22
+          node-version: 24
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         if: hashFiles('**/pyproject.toml', '**/requirements.txt') != ''
         with:
-          python-version: '3.12'
+          python-version: '3.13'
 
       - name: Lane ownership
         if: github.event_name == 'pull_request'
-        run: node hw/hw.mjs lanecheck "origin/${{ github.base_ref }}" "${{ github.head_ref }}"
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: node hw lanecheck "origin/$BASE_REF" "$HEAD_REF"
+
+      - name: Code rules
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: node hw lint "origin/$BASE_REF"
 
       - name: Setup
-        run: node hw/hw.mjs run setup
+        run: node hw run setup
 
       - name: Check
-        run: node hw/hw.mjs run check
+        run: node hw run check

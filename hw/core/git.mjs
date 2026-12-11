@@ -1,0 +1,103 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { run } from './proc.mjs';
+
+const IN_PROGRESS_MARKERS = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock'];
+
+export function git(args, { cwd, timeout } = {}) {
+  return run('git', args, { cwd, timeout });
+}
+
+export function repoRoot(cwd) {
+  const result = git(['rev-parse', '--show-toplevel'], { cwd });
+  return result.ok ? path.resolve(result.out) : null;
+}
+
+export function mainCheckout(cwd) {
+  const result = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd });
+  return result.ok ? path.dirname(path.resolve(result.out)) : null;
+}
+
+export function currentBranch(cwd) {
+  const result = git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd });
+  return result.ok ? result.out : '';
+}
+
+export function defaultBranch(cwd) {
+  const head = git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd });
+  if (head.ok && head.out.startsWith('origin/')) return head.out.slice('origin/'.length);
+  for (const candidate of ['main', 'master']) {
+    if (git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${candidate}`], { cwd }).ok) return candidate;
+  }
+  return 'main';
+}
+
+export function baseRef(cwd) {
+  return `origin/${defaultBranch(cwd)}`;
+}
+
+export function isDefaultBranch(branch, cwd) {
+  return branch === 'main' || branch === 'master' || branch === defaultBranch(cwd);
+}
+
+export function fetchOrigin(cwd, timeout = 120_000) {
+  return git(['fetch', 'origin', '--prune'], { cwd, timeout });
+}
+
+export function mergeBase(cwd, ref) {
+  const result = git(['merge-base', 'HEAD', ref], { cwd });
+  return result.ok ? result.out : null;
+}
+
+function operationInProgress(cwd) {
+  const result = git(['rev-parse', ...IN_PROGRESS_MARKERS.flatMap((marker) => ['--git-path', marker])], { cwd });
+  if (!result.ok) return false;
+  return result.out.split('\n').some((marker) => fs.existsSync(path.resolve(cwd, marker.trim())));
+}
+
+export function hasChanges(cwd) {
+  const result = git(['status', '--porcelain'], { cwd });
+  return result.ok && result.out.length > 0;
+}
+
+export function commitAll(cwd, message) {
+  if (!hasChanges(cwd)) return false;
+  git(['add', '-A'], { cwd });
+  return git(['commit', '-q', '-m', message], { cwd }).ok;
+}
+
+export function pushBranch(cwd, timeout = 120_000) {
+  const plain = git(['push', '-u', 'origin', 'HEAD'], { cwd, timeout });
+  if (plain.ok) return plain;
+  return git(['push', '--force-with-lease', '--force-if-includes', '-u', 'origin', 'HEAD'], { cwd, timeout });
+}
+
+export function checkpoint(cwd, issue) {
+  if (!fs.existsSync(cwd) || operationInProgress(cwd)) return false;
+  commitAll(cwd, `wip: checkpoint (#${issue})`);
+  return pushBranch(cwd, 60_000).ok;
+}
+
+export function changedFiles(cwd, base) {
+  const result = git(['diff', '--name-only', `${base}...HEAD`], { cwd, timeout: 60_000 });
+  return result.ok ? { ok: true, files: result.out.split('\n').filter(Boolean) } : { ok: false, error: result.err };
+}
+
+function slugify(text, maxLength = 24) {
+  const slug = String(text ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, maxLength)
+    .replace(/_+$/g, '');
+  return slug || 'task';
+}
+
+export function taskBranchName(lane, issue, title) {
+  return `${lane}/${issue}_${slugify(title)}`;
+}
+
+export function issueFromBranch(branch) {
+  const match = /^[^/]+\/(\d+)(?=_|$)/.exec(branch ?? '');
+  return match ? Number(match[1]) : null;
+}

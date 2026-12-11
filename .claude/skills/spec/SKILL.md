@@ -26,6 +26,6 @@ The goal of this phase is total alignment: after it, any agent or teammate shoul
    * **docs/ui/<screen>.html**: one static mockup per screen, plain HTML and CSS using the tokens, realistic sample content. Open them in the browser with us and iterate until we say they look right.
    * **docs/FLOWS.md**: each user flow as numbered steps naming the screen and the data at every step, including the demo flow.
    * **docs/ARCHITECTURE.md**: stack and why, components, data flow, and lanes that split the work so lanes rarely touch the same files.
-4. Propose hw/lanes.json (folders per lane) and hw/config.json (setup, check, quickCheck, format, dev, and builder settings) for the stack. Show them and wait for approval before writing.
+4. Propose hw/lanes.json (folders per lane) and hw/config.json (setup, check, quickCheck, format, dev, builder settings, and `rules.bans`) for the stack. Bans are patterns this stack should not use, each with the fix in its message, for example `{"pattern": "\\buseEffect\\(", "files": ["apps/web/**"], "message": "derive the value during render or use a query hook"}`. Ban what needs judgment to use well, so agents never have to judge it. Show both files and wait for approval before writing.
 5. Fill the project name, event and one line pitch at the top of CLAUDE.md.
-6. Summarize the plan in ten lines and list anything still uncertain. When we approve, commit, ship it with /ship, and run `node hw/hw.mjs phase plan`. The next step is /plan.
+6. Summarize the plan in ten lines and list anything still uncertain. When we approve, commit, ship it with /ship, and run `node hw phase plan`. The next step is /plan.

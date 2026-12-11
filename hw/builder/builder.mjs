@@ -1,0 +1,649 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { MINIMUM_CLAUDE_VERSION, claudeVersion, locateClaude } from '../core/claude.mjs';
+import { configProblems, loadConfig } from '../core/config.mjs';
+import { EXIT, HwError } from '../core/errors.mjs';
+import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/files.mjs';
+import { baseRef, checkpoint, defaultBranch, fetchOrigin, git, mainCheckout } from '../core/git.mjs';
+import { GitHub } from '../core/github.mjs';
+import { laneNames, loadLanes } from '../core/lanes.mjs';
+import { pidAlive, run, versionAtLeast } from '../core/proc.mjs';
+import { humanWork, remainingWork, startable, takeovers } from '../core/schedule.mjs';
+import { ACTIVE_STATUSES, CONTROL, MARKERS, STATUS, formatHwBlock, issueMeta } from '../core/tasks.mjs';
+import { openTaskWorktree, removeTaskWorktree, worktreesOf } from '../core/worktree.mjs';
+import { keepAwake } from './awake.mjs';
+import * as prompts from './prompts.mjs';
+import { AUDIT_SCHEMA, REVIEW_SCHEMA } from './schemas.mjs';
+import { HALTING_OUTCOMES, startWorker, stopWorker, summarizeRun, workerAlive } from './worker.mjs';
+
+const HW_ENTRY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hw.mjs');
+const WORK_STAGES = new Set(['build', 'fix', 'conflict', 'cifix']);
+const FAILED_CHECKS = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
+const PASSED_CHECKS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const READ_ONLY_TOOLS_DENIED = 'Edit,Write,NotebookEdit,Bash(git commit:*),Bash(git push:*)';
+const BACKOFF_MINUTES = [1, 3, 8, 15, 30];
+const BOARD_INTERVAL_MS = 120_000;
+const SHEPHERD_INTERVAL_MS = 60_000;
+const BRANCH_UPDATE_INTERVAL_MS = 180_000;
+const TAKEN_BACK_GRACE_MS = 180_000;
+const OTHER_BUILDER_FRESH_MS = 10 * 60_000;
+const EMPTY_STATE = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0 };
+
+const HALT_REASONS = {
+  limited: () => 'Claude reported a usage limit',
+  account: (detail) => `Claude Code could not use this account (${detail})`,
+  'wrong-mode': (detail, mode) => `workers started in ${detail} permission mode instead of ${mode}, so their edits would be refused`,
+};
+
+const HALT_ADVICE = {
+  limited: 'Use a limit reset or wait for it, then run node hw resume.',
+  account: 'Run claude on this machine to sign in again, then run node hw resume.',
+  'wrong-mode': 'Auto mode needs a plan and model that support it. Turn it on, or set builder.permissionMode in hw/config.json, then run node hw resume.',
+};
+
+export function log(...parts) {
+  console.log(`[${new Date().toLocaleTimeString()}]`, ...parts);
+}
+
+export class Builder {
+  constructor(cwd, { once = false, force = false } = {}) {
+    this.root = mainCheckout(cwd);
+    if (!this.root) throw new HwError('run node hw build inside the repo');
+    this.options = { once, force };
+    this.github = new GitHub({ cwd: this.root });
+    this.dir = path.join(this.root, '.hw', 'builder');
+    fs.mkdirSync(path.join(this.dir, 'logs'), { recursive: true });
+    this.stateFile = path.join(this.dir, 'state.json');
+    this.state = { ...EMPTY_STATE, ...readJSON(this.stateFile, {}) };
+    this.claude = locateClaude();
+    this.config = loadConfig(this.root);
+    this.halt = null;
+    this.lastBoard = 0;
+    this.lastShepherd = 0;
+    this.branchUpdates = new Map();
+  }
+
+  get settings() {
+    return this.config.builder;
+  }
+
+  save() {
+    writeJSONAtomic(this.stateFile, this.state);
+  }
+
+  base() {
+    return defaultBranch(this.root);
+  }
+
+  agentBody(name) {
+    return readText(path.join(this.root, '.claude', 'agents', `${name}.md`)).replace(/^---[\s\S]*?---\s*/, '');
+  }
+
+  preflight() {
+    const problems = configProblems(this.config, loadLanes(this.root));
+    if (!this.claude) problems.push('Claude Code is not on PATH. Install it, then run node hw setup.');
+    if (this.claude && !this.claude.fake) {
+      const version = claudeVersion(this.claude);
+      if (!version || !versionAtLeast(version, MINIMUM_CLAUDE_VERSION)) {
+        problems.push(`Claude Code ${version ?? 'of an unknown version'} is too old: the builder needs ${MINIMUM_CLAUDE_VERSION} or newer (run claude update).`);
+      }
+    }
+    if (!this.config.check.trim()) {
+      problems.push('hw/config.json has no "check" command. The builder ships only work that passes it, so set it first (CI runs the same command).');
+    }
+    for (const agent of ['reviewer', 'auditor']) {
+      if (!this.agentBody(agent).trim()) problems.push(`.claude/agents/${agent}.md is missing or empty, and the builder's ${agent} runs from it. Restore it from the kit.`);
+    }
+    return problems;
+  }
+
+  lock() {
+    const file = path.join(this.dir, 'lock.json');
+    const claim = JSON.stringify({ pid: process.pid, at: Date.now(), host: os.hostname() });
+    try {
+      fs.writeFileSync(file, claim, { flag: 'wx' });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const holder = readJSON(file, null);
+      if (holder && holder.pid !== process.pid && pidAlive(holder.pid, holder.at)) {
+        throw new HwError(`the builder is already running on this machine (pid ${holder.pid})`);
+      }
+      writeJSONAtomic(file, JSON.parse(claim));
+    }
+    return () => {
+      if (readJSON(file, null)?.pid === process.pid) removeQuietly(file);
+    };
+  }
+
+  otherBuilder(control) {
+    const board = this.github.statusBoard(control.number);
+    if (!board || board.host === os.hostname()) return null;
+    return Date.now() - board.at < OTHER_BUILDER_FRESH_MS ? board : null;
+  }
+
+  launch(task, prompt, { resume = false, schema = null, readOnly = false } = {}) {
+    const settings = this.settings;
+    const model = readOnly ? settings.reviewModel || settings.model : settings.model;
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', settings.permissionMode, '--permission-prompts', 'none'];
+    if (model) args.push('--model', model);
+    if (resume && task.sessionId) args.push('--resume', task.sessionId);
+    if (schema) args.push('--json-schema', JSON.stringify(schema));
+    if (readOnly) args.push('--disallowedTools', READ_ONLY_TOOLS_DENIED);
+    const logFile = path.join(this.dir, 'logs', `${task.key}-${task.stage}-${Date.now()}.jsonl`);
+    const env = {
+      ...process.env,
+      HW_LANE: task.lane || 'integrator',
+      HW_ISSUE: task.issue ? String(task.issue) : '',
+      HW_WORKER: 'builder',
+      CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '1',
+    };
+    const pid = startWorker(this.claude, { cwd: task.worktree, prompt, logFile, env, args });
+    Object.assign(task, { pid, logFile, savedAt: Date.now(), startedAt: task.startedAt ?? Date.now() });
+    this.save();
+    const resumed = resume && task.sessionId ? ' (resumed)' : '';
+    log(task.issue ? `${task.key}: ${task.stage}${resumed} started` : `${task.stage} started`);
+  }
+
+  launchReview(task) {
+    const reviewer = this.agentBody('reviewer');
+    this.launch(task, prompts.reviewPrompt(task, { reviewer, base: this.base() }), { schema: REVIEW_SCHEMA, readOnly: true });
+  }
+
+  runStage(task) {
+    if (task.stage === 'ship') return this.ship(task);
+    if (task.stage === 'merging') return this.watchPullRequest(task);
+    if (task.stage === 'review') return this.launchReview(task);
+    const prompt = task.sessionId ? prompts.continuePrompt() : prompts.buildPrompt(task, this.base());
+    return this.launch(task, prompt, { resume: Boolean(task.sessionId) });
+  }
+
+  retryLater(task, why) {
+    task.attempt = (task.attempt ?? 0) + 1;
+    task.pid = null;
+    if (task.attempt > this.settings.maxAttempts) return this.block(task, `${why}, after ${task.attempt - 1} attempts`);
+    const minutes = BACKOFF_MINUTES[Math.min(task.attempt - 1, BACKOFF_MINUTES.length - 1)];
+    task.retryAt = Date.now() + minutes * 60e3;
+    this.save();
+    log(`${task.key}: ${why}; retrying in ${minutes} min`);
+  }
+
+  block(task, why) {
+    this.github.editIssue(task.issue, { add: [STATUS.blocked], remove: [STATUS.doing, STATUS.review] });
+    this.github.comment(task.issue, `The builder parked this issue: ${why}. The next audit looks at it again.`);
+    checkpoint(task.worktree, task.issue);
+    delete this.state.tasks[task.key];
+    this.save();
+    log(`${task.key}: blocked (${why.split('\n')[0]})`);
+  }
+
+  finishRun(task) {
+    const result = summarizeRun(task.logFile, this.settings.permissionMode);
+    task.pid = null;
+    if (result.sessionId && WORK_STAGES.has(task.stage)) task.sessionId = result.sessionId;
+    if (HALTING_OUTCOMES.has(result.outcome)) {
+      task.relaunch = true;
+      this.halt = { task, outcome: result.outcome, detail: result.detail };
+      return this.save();
+    }
+    if (result.outcome === 'not-started') return this.retryLater(task, 'Claude Code did not start');
+    if (result.outcome === 'interrupted') {
+      task.interruptions = (task.interruptions ?? 0) + 1;
+      if (task.interruptions === 1) return this.runStage(task);
+      return this.retryLater(task, 'the worker stopped before it finished');
+    }
+    if (result.outcome === 'error') return this.retryLater(task, `Claude Code ended with an error (${result.detail})`);
+    task.interruptions = 0;
+    task.attempt = 0;
+    return this.advance(task, result.result);
+  }
+
+  advance(task, result) {
+    const blockedNote = path.join(task.worktree, '.hw', 'blocked.md');
+    if (WORK_STAGES.has(task.stage) && fs.existsSync(blockedNote)) {
+      const why = readText(blockedNote).slice(0, 1500);
+      fs.rmSync(blockedNote, { force: true });
+      return this.block(task, `the worker could not finish:\n\n${why}`);
+    }
+    if (task.stage === 'review') return this.handleVerdict(task, result.structured_output);
+    if (task.stage === 'conflict' || task.stage === 'cifix') {
+      task.stage = 'ship';
+      return this.ship(task);
+    }
+    task.stage = 'review';
+    return this.launchReview(task);
+  }
+
+  handleVerdict(task, verdict) {
+    if (!verdict || typeof verdict.ready !== 'boolean') return this.retryLater(task, 'the review returned no verdict');
+    const findings = verdict.findings ?? [];
+    if (verdict.ready || findings.length === 0) {
+      task.stage = 'ship';
+      return this.ship(task);
+    }
+    if (task.reviewRound >= this.settings.maxReviewRounds) {
+      const notes = findings.map((finding) => `* ${finding.problem}`).join('\n');
+      this.github.comment(task.issue, `Shipping after ${task.reviewRound} review rounds. Remaining reviewer notes:\n\n${notes}`);
+      task.stage = 'ship';
+      return this.ship(task);
+    }
+    task.reviewRound += 1;
+    task.stage = 'fix';
+    return this.launch(task, prompts.fixPrompt(findings), { resume: true });
+  }
+
+  ship(task) {
+    const shipped = run(process.execPath, [HW_ENTRY, 'ship', '--issue', String(task.issue)], { cwd: task.worktree, timeout: 1_800_000 });
+    const tail = (count) => shipped.out.split('\n').slice(-count).join('\n');
+    if (shipped.code === EXIT.ok) {
+      task.stage = 'merging';
+      task.pr = Number(/\/pull\/(\d+)/.exec(shipped.out)?.[1]) || task.pr;
+      task.attempt = 0;
+      this.save();
+      return log(`${task.key}: PR ${task.pr ?? ''} queued`);
+    }
+    if (shipped.code === EXIT.checkFailed) {
+      task.shipFailures = (task.shipFailures ?? 0) + 1;
+      if (task.shipFailures > this.settings.maxAttempts) return this.block(task, 'the checks kept failing after repeated fixes');
+      log(`${task.key}: ${/^hw lint: \d+ problem/m.test(shipped.out) ? 'the code rules' : 'the check'} failed before shipping`);
+      task.stage = 'fix';
+      return this.launch(task, prompts.checkFailedPrompt(tail(120)), { resume: true });
+    }
+    if (shipped.code === EXIT.conflict) {
+      log(`${task.key}: the rebase on main hit a conflict`);
+      task.stage = 'conflict';
+      return this.launch(task, prompts.conflictPrompt(tail(40), this.base()), { resume: true });
+    }
+    task.stage = 'ship';
+    return this.retryLater(task, `ship failed: ${tail(5).replace(/\s+/g, ' ').trim() || `exit ${shipped.code}`}`);
+  }
+
+  watchPullRequest(task) {
+    const pulls = this.github.pullRequestsFor(task.branch);
+    if (pulls === null) return;
+    const pull = pulls[0];
+    if (!pull) {
+      task.stage = 'ship';
+      return this.retryLater(task, 'its PR was not found after shipping');
+    }
+    if (pull.state === 'MERGED') {
+      log(`${task.key}: merged`);
+      removeTaskWorktree(this.root, { path: task.worktree, branch: task.branch });
+      delete this.state.tasks[task.key];
+      this.state.mergedSinceAudit += 1;
+      return this.save();
+    }
+    if (pull.state === 'CLOSED') return this.block(task, 'its PR was closed without merging');
+    const checks = (pull.statusCheckRollup ?? []).map((check) => check.conclusion || check.state);
+    if (checks.some((state) => FAILED_CHECKS.has(state))) {
+      task.stage = 'cifix';
+      return this.launch(task, prompts.ciFailedPrompt(this.github.failedRunLog(task.branch)), { resume: true });
+    }
+    if (pull.mergeable === 'CONFLICTING') {
+      task.stage = 'conflict';
+      return this.launch(task, prompts.conflictPrompt('', this.base()), { resume: true });
+    }
+    const green = checks.length > 0 && checks.every((state) => PASSED_CHECKS.has(state));
+    if (!green || pull.autoMergeRequest) return;
+    task.requeues = (task.requeues ?? 0) + 1;
+    this.save();
+    if (task.requeues > 2) {
+      task.requeues = 0;
+      task.stage = 'conflict';
+      return this.launch(task, prompts.mergeQueuePrompt(this.base()), { resume: true });
+    }
+    this.github.queue(pull.number);
+  }
+
+  progress(task) {
+    if (workerAlive(task)) return;
+    if (task.retryAt && Date.now() < task.retryAt) return;
+    if (task.retryAt || task.relaunch) {
+      task.retryAt = null;
+      task.relaunch = false;
+      return this.runStage(task);
+    }
+    if (task.stage === 'merging') return this.watchPullRequest(task);
+    if (task.stage === 'ship') return this.ship(task);
+    return this.finishRun(task);
+  }
+
+  forget(task, { removeWorktree }) {
+    if (workerAlive(task)) stopWorker(task);
+    if (removeWorktree) removeTaskWorktree(this.root, { path: task.worktree, branch: task.branch });
+    else checkpoint(task.worktree, task.issue);
+    delete this.state.tasks[task.key];
+  }
+
+  stillOurs(task, meta) {
+    if (!meta && task.stage !== 'merging') {
+      const issue = this.github.issue(task.issue);
+      if (!issue || issue.state !== 'CLOSED') return Boolean(issue);
+      log(`${task.key}: the issue was closed elsewhere; cleaning up`);
+      this.forget(task, { removeWorktree: true });
+      return false;
+    }
+    if (meta && !meta.builder && task.stage !== 'merging' && Date.now() - (task.claimedAt ?? 0) > TAKEN_BACK_GRACE_MS) {
+      log(`${task.key}: a person took this issue back`);
+      this.forget(task, { removeWorktree: false });
+      return false;
+    }
+    return true;
+  }
+
+  start(meta, reason) {
+    const claim = this.github.claim(meta.number, { unassign: reason ? meta.assignees : [] });
+    if (!claim.won) {
+      log(`#${meta.number}: ${claim.winner} claimed it first`);
+      return false;
+    }
+    this.github.editIssue(meta.number, { add: ['builder', STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked] });
+    if (reason) {
+      this.github.comment(meta.number, `The builder took this over: ${reason}. It continues from the pushed branch and any handoff notes. To take it back, run node hw new ${meta.number} --force.`);
+    }
+    const task = { key: `${meta.lane}_${meta.number}`, issue: meta.number, title: meta.title, lane: meta.lane, stage: 'build', attempt: 0, reviewRound: 0, takeover: Boolean(reason), sessionId: null, pid: null, claimedAt: Date.now() };
+    const worktree = openTaskWorktree({ root: this.root, config: this.config, lane: meta.lane, issue: meta.number, title: meta.title });
+    if (!worktree.ok) {
+      log(`${task.key}: could not create a worktree (${worktree.error}); it goes back on the board`);
+      this.github.editIssue(meta.number, { add: [STATUS.todo], remove: ['builder', STATUS.doing], unassign: ['@me'] });
+      return false;
+    }
+    Object.assign(task, { worktree: worktree.path, branch: worktree.branch });
+    this.state.tasks[task.key] = task;
+    this.launch(task, prompts.buildPrompt(task, this.base()));
+    return true;
+  }
+
+  takeOver(open, slots) {
+    if (!this.settings.takeover || slots <= 0) return 0;
+    const owned = new Set(Object.values(this.state.tasks).map((task) => task.issue));
+    const candidates = open.filter((meta) => [STATUS.doing, STATUS.stalled].includes(meta.status) && !owned.has(meta.number) && !meta.human && !meta.control);
+    const heartbeats = new Map();
+    const stalledAt = new Map();
+    for (const meta of candidates) {
+      const activity = this.github.activity(meta.number);
+      heartbeats.set(meta.number, activity ? activity.heartbeat : Date.now());
+      if (activity?.stalledAt) stalledAt.set(meta.number, activity.stalledAt);
+    }
+    let started = 0;
+    for (const { meta, reason } of takeovers(candidates, { heartbeats, stalledAt, owned, now: Date.now(), ...this.settings })) {
+      if (started >= slots) break;
+      if (this.start(meta, reason)) started += 1;
+    }
+    return started;
+  }
+
+  startNew(open, slots) {
+    if (slots <= 0) return 0;
+    const active = open.filter((meta) => ACTIVE_STATUSES.includes(meta.status));
+    let started = 0;
+    for (const meta of startable(open, active, laneNames(loadLanes(this.root)), { slots, perLane: this.settings.perLane })) {
+      if (this.start(meta, null)) started += 1;
+    }
+    return started;
+  }
+
+  maybeAudit(open) {
+    if (this.state.audit) return;
+    const settings = this.settings;
+    const todo = open.filter((meta) => !meta.control && !meta.human && meta.status === STATUS.todo);
+    const peopleBusy = open.some((meta) => !meta.builder && !meta.human && ACTIVE_STATUSES.includes(meta.status));
+    const idle = Object.keys(this.state.tasks).length === 0 && todo.length === 0 && !peopleBusy;
+    const quietLongEnough = Date.now() - (this.state.lastAuditAt ?? 0) > settings.idleAuditMinutes * 60e3;
+    if ((idle && (this.state.mergedSinceAudit > 0 || quietLongEnough)) || this.state.mergedSinceAudit >= settings.auditEvery) {
+      this.startAudit(open.filter((meta) => !meta.control));
+    }
+  }
+
+  startAudit(open) {
+    const key = `audit_${Date.now()}`;
+    const worktree = path.join(worktreesOf(this.root), key);
+    fetchOrigin(this.root);
+    const added = git(['worktree', 'add', '--detach', worktree, baseRef(this.root)], { cwd: this.root, timeout: 120_000 });
+    if (!added.ok) return log(`audit: could not create a worktree (${added.err})`);
+    this.state.lastAuditAt = Date.now();
+    this.state.audit = { key, issue: null, lane: 'integrator', stage: 'audit', worktree };
+    const prompt = prompts.auditPrompt({
+      auditor: this.agentBody('auditor'),
+      lanes: laneNames(loadLanes(this.root)),
+      open,
+      closed: this.github.recentClosedTitles(),
+      maxIssues: this.settings.auditMaxIssues,
+    });
+    this.launch(this.state.audit, prompt, { schema: AUDIT_SCHEMA, readOnly: true });
+  }
+
+  fileAuditIssues(report) {
+    const lanes = laneNames(loadLanes(this.root));
+    let created = 0;
+    for (const gap of (report.issues ?? []).slice(0, this.settings.auditMaxIssues)) {
+      const lane = lanes.includes(gap.lane) ? gap.lane : 'integrator';
+      const block = formatHwBlock({
+        feature: gap.feature,
+        lane,
+        priority: Number.isInteger(gap.priority) ? gap.priority : 1,
+        depends: gap.depends ?? [],
+        paths: gap.paths ?? [],
+        kind: gap.kind || 'gap',
+      });
+      const number = this.github.createIssue({ title: gap.title, body: `${block}\n\n${gap.body}`, labels: [`lane:${lane}`, STATUS.todo, 'gap', ...(gap.demo ? ['demo'] : [])] });
+      if (number) created += 1;
+    }
+    return created;
+  }
+
+  finishAudit(open) {
+    const audit = this.state.audit;
+    const result = summarizeRun(audit.logFile, this.settings.permissionMode);
+    git(['worktree', 'remove', '--force', audit.worktree], { cwd: this.root, timeout: 120_000 });
+    this.state.audit = null;
+    if (HALTING_OUTCOMES.has(result.outcome)) {
+      this.halt = { task: null, outcome: result.outcome, detail: result.detail };
+      return 'halt';
+    }
+    const report = result.outcome === 'success' ? result.result.structured_output : null;
+    if (!report) {
+      log('audit ended without a result; it runs again later');
+      return 'retry';
+    }
+    const created = this.fileAuditIssues(report);
+    for (const number of report.retry ?? []) {
+      this.state.blockedRetries[number] = (this.state.blockedRetries[number] ?? 0) + 1;
+      if (this.state.blockedRetries[number] > 2) continue;
+      this.github.editIssue(number, { add: [STATUS.todo], remove: [STATUS.blocked, 'builder'], unassign: ['@me'] });
+      this.github.comment(number, 'The audit thinks a new approach can work, so this is back on the board.');
+    }
+    const dropped = new Set((report.drop ?? []).map((entry) => entry.number));
+    for (const entry of report.drop ?? []) this.github.closeIssue(entry.number, `Closed by the audit: ${entry.reason}`);
+    this.state.mergedSinceAudit = 0;
+    const stillOpen = remainingWork(open).filter((meta) => !dropped.has(meta.number));
+    this.state.cleanAudits = report.complete && created === 0 && stillOpen.length === 0 ? this.state.cleanAudits + 1 : 0;
+    const control = this.github.controlIssue();
+    if (control) {
+      this.github.comment(control.number, `Audit: ${report.summary}\n\nNew issues: ${created}. Clean audits in a row: ${this.state.cleanAudits} of ${this.settings.completeAfterCleanAudits}.`);
+    }
+    log(`audit done: ${created} new issue(s), clean streak ${this.state.cleanAudits}`);
+    if (this.state.cleanAudits >= this.settings.completeAfterCleanAudits) return 'complete';
+    return created > 0 || (report.retry ?? []).length ? 'filed' : 'continue';
+  }
+
+  stopAll() {
+    for (const task of Object.values(this.state.tasks)) {
+      if (workerAlive(task)) stopWorker(task);
+      if (WORK_STAGES.has(task.stage) || task.stage === 'review') {
+        const last = summarizeRun(task.logFile, this.settings.permissionMode);
+        if (last.sessionId && WORK_STAGES.has(task.stage)) task.sessionId = last.sessionId;
+        if (!last.result || last.outcome !== 'success') task.relaunch = true;
+      }
+      if (task.worktree) checkpoint(task.worktree, task.issue);
+    }
+    const audit = this.state.audit;
+    if (audit) {
+      if (workerAlive(audit)) stopWorker(audit);
+      git(['worktree', 'remove', '--force', audit.worktree], { cwd: this.root, timeout: 120_000 });
+      this.state.audit = null;
+    }
+    this.save();
+  }
+
+  stopForHalt(control) {
+    const { task, outcome, detail } = this.halt;
+    this.halt = null;
+    const reason = HALT_REASONS[outcome](detail, this.settings.permissionMode);
+    if (control) {
+      this.github.editIssue(control.number, { add: [CONTROL.stop] });
+      const where = task?.issue ? ` while working on #${task.issue}` : '';
+      this.github.comment(control.number, `@${this.github.login()} The builder stopped because ${reason}${where}. Work is saved. ${HALT_ADVICE[outcome]}`);
+    }
+    this.stopAll();
+    log(`${reason}: the builder stopped until node hw resume`);
+    return 'stopped';
+  }
+
+  describe(task) {
+    if (workerAlive(task)) return 'working';
+    return task.retryAt ? 'waiting to retry' : 'idle';
+  }
+
+  postBoard(control, summary) {
+    if (!control || Date.now() - this.lastBoard < BOARD_INTERVAL_MS) return;
+    this.lastBoard = Date.now();
+    const rows = Object.values(this.state.tasks).map((task) => `| #${task.issue} | ${task.lane} | ${task.stage} | ${this.describe(task)} |`);
+    const body = [
+      `Builder on ${os.hostname()} at ${new Date().toISOString()}`,
+      '',
+      `State: ${summary}`,
+      '',
+      '| Issue | Lane | Stage | Process |',
+      '| --- | --- | --- | --- |',
+      ...(rows.length ? rows : ['| none | | | |']),
+      '',
+      `Merged since last audit: ${this.state.mergedSinceAudit}. Clean audits in a row: ${this.state.cleanAudits} of ${this.settings.completeAfterCleanAudits}.`,
+    ].join('\n');
+    this.github.upsertMarkedComment(control.number, MARKERS.statusBoard, body);
+  }
+
+  shepherd() {
+    if (Date.now() - this.lastShepherd < SHEPHERD_INTERVAL_MS) return;
+    this.lastShepherd = Date.now();
+    const behind = this.github
+      .openPullRequests()
+      .filter((pull) => pull.autoMergeRequest && pull.mergeStateStatus === 'BEHIND')
+      .sort((a, b) => a.number - b.number)[0];
+    if (!behind || Date.now() - (this.branchUpdates.get(behind.number) ?? 0) < BRANCH_UPDATE_INTERVAL_MS) return;
+    this.branchUpdates.set(behind.number, Date.now());
+    const updated = this.github.updateBranch(behind.number);
+    log(updated.ok ? `PR #${behind.number} was behind ${this.base()}: updated its branch so it can merge` : `PR #${behind.number} is behind and could not be updated: ${updated.err}`);
+  }
+
+  cycle() {
+    this.config = loadConfig(this.root);
+    const control = this.github.controlIssue();
+    const labels = control?.labels ?? [];
+    if (!this.options.force && !labels.includes('phase:build')) {
+      log('the control issue is not in phase:build yet; finish /spec and /plan, then run node hw phase build');
+      return 'idle';
+    }
+    if (labels.includes(CONTROL.stop)) {
+      this.stopAll();
+      this.postBoard(control, `stopped (${CONTROL.stop}). Run node hw resume to continue.`);
+      return 'stopped';
+    }
+    this.shepherd();
+    const issues = this.github.openIssues();
+    if (!issues) {
+      log('GitHub did not answer; trying again next cycle');
+      return 'working';
+    }
+    const open = issues.map(issueMeta);
+    const byNumber = new Map(open.map((meta) => [meta.number, meta]));
+    for (const task of Object.values(this.state.tasks)) {
+      if (this.stillOurs(task, byNumber.get(task.issue))) this.progress(task);
+      if (this.halt) break;
+    }
+    if (!this.halt && this.state.audit && !workerAlive(this.state.audit)) {
+      const outcome = this.finishAudit(open);
+      if (outcome === 'complete' || outcome === 'filed') {
+        this.save();
+        return outcome === 'complete' ? 'complete' : 'working';
+      }
+    }
+    if (this.halt) return this.stopForHalt(control);
+    this.save();
+    if (labels.includes(CONTROL.paused)) {
+      this.postBoard(control, `paused (${CONTROL.paused}): finishing current tasks, starting nothing new.`);
+      return 'paused';
+    }
+    let slots = this.settings.workers - Object.values(this.state.tasks).filter((task) => task.stage !== 'merging').length;
+    slots -= this.takeOver(open, slots);
+    this.startNew(open, slots);
+    this.maybeAudit(open);
+    const waiting = open.filter((meta) => !meta.control && !meta.human && meta.status === STATUS.todo).length;
+    this.postBoard(control, `building: ${Object.keys(this.state.tasks).length} task(s) in flight, ${waiting} waiting${this.state.audit ? ', audit running' : ''}.`);
+    return 'working';
+  }
+
+  markComplete() {
+    const control = this.github.controlIssue();
+    if (control) {
+      this.github.editIssue(control.number, { add: ['phase:done'], remove: ['phase:build'] });
+      const hands = humanWork((this.github.openIssues() ?? []).map(issueMeta));
+      const left = hands.length ? ` Still open for a person (hardware, cameras or logins): ${hands.map((meta) => `#${meta.number}`).join(', ')}.` : '';
+      this.github.comment(control.number, `The builder finished: every planned feature it can build is built, and audits in a row found nothing left to build or polish.${left}`);
+    }
+    log('project complete');
+  }
+
+  status() {
+    const tasks = Object.values(this.state.tasks);
+    const lines = tasks.length ? tasks.map((task) => `#${task.issue} ${task.lane} ${task.stage} ${this.describe(task)}`) : ['no tasks in flight'];
+    lines.push(`audit: ${this.state.audit ? 'running' : 'none'}; merged since last audit: ${this.state.mergedSinceAudit}; clean audits in a row: ${this.state.cleanAudits}`);
+    return lines.join('\n');
+  }
+
+  async run() {
+    const problems = this.preflight();
+    if (problems.length) throw new HwError(`the builder cannot start:\n${problems.map((problem) => `  * ${problem}`).join('\n')}`);
+    const unlock = this.lock();
+    const control = this.options.force ? null : this.github.controlIssue();
+    const elsewhere = control ? this.otherBuilder(control) : null;
+    if (elsewhere) {
+      unlock();
+      const minutes = Math.round((Date.now() - elsewhere.at) / 60e3);
+      throw new HwError(`a builder on ${elsewhere.host} posted its status ${minutes} minute(s) ago. Run one builder per repo; pass --force if that one is gone.`);
+    }
+    const awake = this.settings.keepAwake ? keepAwake(process.pid) : null;
+    const shutdown = () => {
+      awake?.kill();
+      unlock();
+    };
+    const exitOnSignal = () => {
+      log('builder exiting; workers keep running and the next node hw build picks them up');
+      shutdown();
+      process.exit(0);
+    };
+    process.once('SIGINT', exitOnSignal);
+    process.once('SIGTERM', exitOnSignal);
+    log(`builder started in ${this.root}`);
+    try {
+      for (;;) {
+        let outcome;
+        try {
+          outcome = this.cycle();
+        } catch (error) {
+          log(`cycle error: ${error.stack ?? error.message}`);
+          outcome = 'error';
+        }
+        if (outcome === 'complete') {
+          this.markComplete();
+          break;
+        }
+        if (this.options.once) break;
+        await new Promise((resolve) => setTimeout(resolve, this.settings.pollSeconds * 1000));
+      }
+    } finally {
+      shutdown();
+    }
+  }
+}

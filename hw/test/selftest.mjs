@@ -11,6 +11,7 @@ import { copyTree } from '../core/files.mjs';
 import { globToRegExp, laneDecision, loadLanes } from '../core/lanes.mjs';
 import { IS_WINDOWS, batchCommandLine, launchSpec, run, versionAtLeast } from '../core/proc.mjs';
 import { addedLines, checkSource, lintRepository } from '../core/rules.mjs';
+import { loadFeatures, readinessProblems, specProblems, uncoveredFeatures } from '../core/spec.mjs';
 import { startable, takeovers } from '../core/schedule.mjs';
 import { formatHwBlock, parseHwBlock } from '../core/tasks.mjs';
 
@@ -180,6 +181,26 @@ function metadata(expect) {
   expect('every command has a usage line, a summary and a handler', commands.every((command) => command.usage.startsWith(command.name) && command.summary && typeof command.run === 'function'));
 }
 
+function specGates(expect, folder) {
+  const root = path.join(folder, 'spec');
+  fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
+  const lanes = ['web', 'api', 'integrator'];
+  const write = (file, value) => fs.writeFileSync(path.join(root, file), typeof value === 'string' ? value : JSON.stringify(value));
+  const board = { id: 'F1', title: 'Board', lane: 'web', acceptance: ['the count drops a second after a take'], tests: ['count.test.ts'] };
+  const buyer = { id: 'F2', title: 'Buyer', lane: 'api', acceptance: ['a cart fills at the supplier'], tests: [] };
+  expect('grill gate: with nothing written the plan cannot start', specProblems(root, lanes).some((problem) => problem.includes('docs/SPEC.md is missing')));
+  write('docs/SPEC.md', '# SPEC\n\n## Open questions\n\n* Which two retailers pass the supplier test?\n\n## Decided later\n\n* The logo: Miller picks it by Saturday noon.\n');
+  write('docs/features.json', { features: [board, buyer] });
+  const blocked = specProblems(root, lanes);
+  expect('grill gate: an open question blocks the plan, a decision assigned for later does not', blocked.some((problem) => problem.includes('Which two retailers')) && !blocked.some((problem) => problem.includes('logo')));
+  expect('grill gate: a feature with no tests to prove it blocks the plan', blocked.some((problem) => problem.startsWith('F2') && problem.includes('tests')));
+  write('docs/SPEC.md', '# SPEC\n\n## Open questions\n\nNone.\n');
+  write('docs/features.json', [board, { ...buyer, tests: ['cart.test.ts'] }]);
+  expect('grill gate: a finished grill lets the plan start', specProblems(root, lanes).length === 0);
+  expect('build gate: a feature with no task blocks the build', uncoveredFeatures(loadFeatures(root), [{ body: formatHwBlock({ feature: 'F1', lane: 'web' }) }]).join() === 'F2');
+  expect('build gate: no answer from GitHub blocks the build instead of passing it', readinessProblems('build', { root, lanes, issues: () => null }).length === 1);
+}
+
 function makeRepository(folder) {
   const git = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'ignore' });
   const origin = path.join(folder, 'origin.git');
@@ -282,6 +303,12 @@ function hooks(expect, folder) {
     const result = hw('plan', 'apply', planFile);
     return { code: result.status, text: `${result.stdout}${result.stderr}` };
   };
+  const phase = hw('phase', 'plan');
+  expect('phase plan: refuses until the grill has written the spec', phase.status === 1 && `${phase.stdout}${phase.stderr}`.includes('docs/SPEC.md is missing'));
+  fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'docs', 'features.json'), JSON.stringify([{ id: 'F1', title: 'Home', lane: 'web', acceptance: ['opens'], tests: ['home.test.ts'] }]));
+  const unknownFeature = applyPlan([{ id: 'T1', title: 'Home', lane: 'web', feature: 'F9' }]);
+  expect('plan apply: a task naming a feature that is not in docs/features.json stops the plan', unknownFeature.code === 1 && unknownFeature.text.includes('F9'));
   const missing = applyPlan([{ id: 'T1', title: 'Home', lane: 'web', depends: ['T9'] }]);
   expect('plan apply: a dependency on a task that does not exist stops the whole plan', missing.code === 1 && missing.text.includes('"T9"'));
   const cycle = applyPlan([{ id: 'T1', title: 'Home', lane: 'web', depends: ['T2'] }, { id: 'T2', title: 'API', lane: 'api', depends: ['T1'] }]);
@@ -320,7 +347,7 @@ async function removeWhenUnlocked(folder) {
   }
 }
 
-const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, hooks, kitHygiene];
+const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, hooks, kitHygiene];
 
 export async function runSelftest() {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-selftest-'));

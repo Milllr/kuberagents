@@ -55,6 +55,10 @@ export class GitHub {
     return this.json(['issue', 'list', '--state', 'open', '--limit', '1000', '--json', ISSUE_FIELDS], null, { timeout: 60_000 });
   }
 
+  allIssues() {
+    return this.json(['issue', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,title,body,state'], null, { timeout: 60_000 });
+  }
+
   recentClosedTitles(limit = 80) {
     const closed = this.json(['issue', 'list', '--state', 'closed', '--limit', String(limit), '--json', 'number,title'], []);
     return closed.map((issue) => `#${issue.number} ${issue.title}`);

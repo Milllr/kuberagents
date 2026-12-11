@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { EXIT, fail } from '../core/errors.mjs';
 import { defaultBranch } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
-import { loadLanes } from '../core/lanes.mjs';
+import { laneNames, loadLanes } from '../core/lanes.mjs';
+import { readinessProblems } from '../core/spec.mjs';
 import { CONTROL } from '../core/tasks.mjs';
 import { checkoutRoot, mainRoot, ok, say } from './output.mjs';
 
@@ -16,18 +17,26 @@ function controlIssue(github) {
 
 export const phase = {
   name: 'phase',
-  usage: 'phase [spec|plan|build|done]',
-  summary: 'show or set the project phase on the control issue',
+  usage: 'phase [spec|plan|build|done] [--force]',
+  summary: 'show or set the project phase; plan waits for a finished grill, build for a task on every feature',
   group: 'Plan and build',
-  run({ positionals: [wanted] }) {
-    const github = new GitHub({ cwd: mainRoot() });
+  options: { force: { type: 'boolean' } },
+  run({ positionals: [wanted], values }) {
+    const root = mainRoot();
+    const github = new GitHub({ cwd: root });
+    if (wanted && !CONTROL.phases.includes(wanted)) fail(`phase must be one of ${CONTROL.phases.join(', ')}`);
+    if (wanted && !values.force) {
+      const problems = readinessProblems(wanted, { root, lanes: laneNames(loadLanes(root)), issues: () => github.allIssues() });
+      if (problems.length) {
+        fail(`not ready for phase ${wanted}:\n${problems.map((problem) => `  * ${problem}`).join('\n')}\nSettle these with the team (/grill-me, then /spec or /plan again), or pass --force to move on anyway.`);
+      }
+    }
     const control = controlIssue(github);
     const current = control.labels.filter((label) => label.startsWith('phase:'));
     if (!wanted) {
       say(current.join(', ') || 'no phase label');
       return EXIT.ok;
     }
-    if (!CONTROL.phases.includes(wanted)) fail(`phase must be one of ${CONTROL.phases.join(', ')}`);
     github.editIssue(control.number, { add: [`phase:${wanted}`], remove: current.filter((label) => label !== `phase:${wanted}`) });
     github.comment(control.number, `Phase is now ${wanted}.`);
     ok(`phase:${wanted}`);

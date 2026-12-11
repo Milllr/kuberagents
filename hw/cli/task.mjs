@@ -222,6 +222,17 @@ export const keep = {
   },
 };
 
+const REFLOG_ENTRIES_CHECKED = 30;
+
+function remoteWorkIsLocal(root, branch, remoteRef) {
+  const tip = git(['rev-parse', '--verify', '--quiet', remoteRef], { cwd: root });
+  if (!tip.ok || git(['merge-base', '--is-ancestor', tip.out, 'HEAD'], { cwd: root }).ok) return true;
+  const history = git(['reflog', 'show', '--format=%H', `refs/heads/${branch}`], { cwd: root });
+  const seen = history.ok ? [...new Set(history.out.split('\n').filter(Boolean))] : [];
+  if (seen.includes(tip.out)) return true;
+  return seen.slice(0, REFLOG_ENTRIES_CHECKED).some((entry) => git(['merge-base', '--is-ancestor', tip.out, entry], { cwd: root }).ok);
+}
+
 export const ship = {
   name: 'ship',
   usage: 'ship [--hold]',
@@ -249,8 +260,8 @@ export const ship = {
     const base = baseRef(root);
     const before = mergeBase(root, base);
     const pushedBefore = `origin/${branch}`;
-    const behindRemote = git(['rev-parse', '--verify', '--quiet', pushedBefore], { cwd: root }).ok && !git(['merge-base', '--is-ancestor', pushedBefore, 'HEAD'], { cwd: root }).ok;
-    for (const onto of behindRemote ? [pushedBefore, base] : [base]) {
+    const takeRemoteFirst = !remoteWorkIsLocal(root, branch, pushedBefore);
+    for (const onto of takeRemoteFirst ? [pushedBefore, base] : [base]) {
       if (git(['rebase', '--autostash', onto], { cwd: root, timeout: 300_000 }).ok) continue;
       const conflicts = git(['diff', '--name-only', '--diff-filter=U'], { cwd: root }).out;
       git(['rebase', '--abort'], { cwd: root });

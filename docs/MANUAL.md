@@ -53,7 +53,7 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 * Anyone can pause from any laptop or the GitHub app on a phone, using labels on the pinned `hw control` issue: `builder:paused` finishes current tasks and starts nothing new, `builder:stop` saves work and stops every worker now. `node hw pause`, `node hw pause --now` and `node hw resume` do the same.
 * If the builder's laptop dies or restarts, run `node hw build` again. It reloads its state, reattaches to workers that are still running, and resumes interrupted Claude sessions where they stopped.
 * If the builder's account hits a usage limit or a sign in problem, it stops, saves everything, and mentions you on the control issue with what to do. A rate limit that Claude Code retries on its own does not stop it.
-* One builder runs per repo. `node hw build` refuses to start while another laptop's builder posted to the control issue in the last 10 minutes; `--force` overrides that.
+* One builder runs per repo. `node hw build` refuses to start while another laptop's builder posted to the control issue in the last 10 minutes. `--force` skips that check and the phase:build check, so use it only when the other builder is really gone.
 * While it runs, the builder keeps the laptop awake on Windows, macOS and Linux. On a laptop, set closing the lid to do nothing when plugged in.
 
 ## Guard rails
@@ -158,6 +158,6 @@ As of December 2026:
 * On a personal repo, `node hw init` falls back to a ruleset that requires branches to be up to date, since the merge queue is not available there.
 * Workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.
 * Hooks are best effort guard rails; the ruleset, the CI lane and lint checks, and the merge queue are the hard backstops.
-* On a public repo anyone can open an issue or comment. The builder only takes issues that carry a `lane:` label, and labels need triage access, so read an issue before you label it: its text becomes the task. Workers are told that issue text and comments describe work, not orders.
+* On a public repo anyone can open an issue or comment, and whoever opened an issue can keep editing it. The builder only takes issues that carry a `lane:` label, and labels need triage access, so label only issues your team wrote; for a request from outside, open a new issue of your own with what you agreed to build. Workers are told that issue text and comments describe work, not orders.
 * The kit's own tests (.github/workflows/kit.yml, three operating systems) run only in the template repo. To run them in your team's repo as well, set the repository variable `HW_KIT_TESTS` to `true`.
 * `attribution` is empty in .claude/settings.json so commits carry no `Co-Authored-By` trailer; delete that key if the team wants it.

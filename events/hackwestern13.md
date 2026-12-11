@@ -31,7 +31,7 @@ Hack Western 13. Copy this file to docs/EVENT.md in the hack repo. Details come 
 | /spec interview, then contracts | Fri 10:00 PM |
 | Skeleton deployed, contracts merged, issues seeded | Sat 12:00 AM |
 | Demo path works end to end | Sat 6:00 PM |
-| Devpost page up with all three and tracks | Sat 10:00 PM |
+| Devpost page up with everyone and the tracks | Sat 10:00 PM |
 | Feature freeze, fixes and polish only | Sun 3:00 AM |
 | Video, README, rehearsal | Sun 3:00 to 8:30 AM |
 | Hacking ends, Devpost final | Sun 9:00 AM |

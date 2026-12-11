@@ -1,4 +1,4 @@
-<img src=".github/readme/kuberagents.gif" width="100%" alt="hw simulate running the whole builder loop against a fake GitHub and a fake Claude: tasks built, reviewed, fixed, queued and merged lane by lane, a takeover, a usage limit, two audits, and all 16 checks passing">
+<img src=".github/readme/kuberagents.gif" width="100%" alt="hw simulate running the whole builder loop against a fake GitHub and a fake Claude: tasks built, reviewed, fixed, queued and merged lane by lane, two takeovers, a usage limit, a comment caught by the code rules, the audits, and all 19 checks passing">
 
 # kuberagents
 

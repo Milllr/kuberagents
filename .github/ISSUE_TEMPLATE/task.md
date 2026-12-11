@@ -1,6 +1,6 @@
 ---
 name: Task
-about: One agent, one worktree, one PR
+about: One task in one lane, one worktree, one PR
 labels: status:todo
 ---
 
@@ -10,7 +10,7 @@ One sentence.
 
 ## Lane and paths
 
-lane: web | api | ai | integrator. Paths it may touch:
+Add one `lane:<name>` label; the lanes are in hw/lanes.json. Paths it may touch:
 
 ## Depends on
 

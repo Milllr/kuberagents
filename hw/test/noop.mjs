@@ -1,1 +1,1 @@
-// does nothing: stands in for gh in the hook self test
+process.exitCode = 0;

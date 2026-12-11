@@ -1,0 +1,118 @@
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { EXIT, fail } from '../core/errors.mjs';
+import { defaultBranch } from '../core/git.mjs';
+import { GitHub } from '../core/github.mjs';
+import { loadLanes } from '../core/lanes.mjs';
+import { CONTROL } from '../core/tasks.mjs';
+import { checkoutRoot, mainRoot, ok, say } from './output.mjs';
+
+const SESSION_BRIEF = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '.claude', 'hooks', 'session_brief.mjs');
+
+function controlIssue(github) {
+  return github.ensureControlIssue() ?? fail('could not find or create the control issue');
+}
+
+export const phase = {
+  name: 'phase',
+  usage: 'phase [spec|plan|build|done]',
+  summary: 'show or set the project phase on the control issue',
+  group: 'Plan and build',
+  run({ positionals: [wanted] }) {
+    const github = new GitHub({ cwd: mainRoot() });
+    const control = controlIssue(github);
+    const current = control.labels.filter((label) => label.startsWith('phase:'));
+    if (!wanted) {
+      say(current.join(', ') || 'no phase label');
+      return EXIT.ok;
+    }
+    if (!CONTROL.phases.includes(wanted)) fail(`phase must be one of ${CONTROL.phases.join(', ')}`);
+    github.editIssue(control.number, { add: [`phase:${wanted}`], remove: current.filter((label) => label !== `phase:${wanted}`) });
+    github.comment(control.number, `Phase is now ${wanted}.`);
+    ok(`phase:${wanted}`);
+    return EXIT.ok;
+  },
+};
+
+export const pause = {
+  name: 'pause',
+  usage: 'pause [--now]',
+  summary: 'pause the builder (it finishes current tasks), or stop it now; works from any laptop',
+  group: 'Plan and build',
+  options: { now: { type: 'boolean' } },
+  run({ values }) {
+    const github = new GitHub({ cwd: mainRoot() });
+    github.editIssue(controlIssue(github).number, { add: [values.now ? CONTROL.stop : CONTROL.paused] });
+    ok(values.now ? 'builder told to save work and stop now' : 'builder paused: it finishes current tasks and starts nothing new');
+    return EXIT.ok;
+  },
+};
+
+export const resume = {
+  name: 'resume',
+  usage: 'resume',
+  summary: 'resume the builder',
+  group: 'Plan and build',
+  run() {
+    const github = new GitHub({ cwd: mainRoot() });
+    github.editIssue(controlIssue(github).number, { remove: [CONTROL.paused, CONTROL.stop] });
+    ok('builder resumed: it picks up within a minute. If its laptop restarted, run node hw build there again');
+    return EXIT.ok;
+  },
+};
+
+export const standup = {
+  name: 'standup',
+  usage: 'standup [--hours <n>]',
+  summary: 'what merged, what is open and what is blocked (used by /standup)',
+  group: 'See the team',
+  options: { hours: { type: 'string' } },
+  run({ values }) {
+    const root = mainRoot();
+    const github = new GitHub({ cwd: root });
+    const hours = Number(values.hours) || 3;
+    const since = new Date(Date.now() - hours * 3600e3).toISOString().slice(0, 16);
+    const section = (title, args) => {
+      const result = github.call(args, { timeout: 30_000 });
+      say(`\n## ${title}\n${result.ok ? result.out || 'none' : result.err}`);
+    };
+    section(`Merged in the last ${hours}h`, ['pr', 'list', '--state', 'merged', '--search', `merged:>=${since}`, '--limit', '50']);
+    section('Open PRs', ['pr', 'list', '--state', 'open', '--json', 'number,title,author,statusCheckRollup', '--jq', '.[] | "#\\(.number) \\(.title) [\\(.author.login)] checks: \\([.statusCheckRollup[]?.conclusion] | join(","))"']);
+    section('In progress', ['issue', 'list', '--label', 'status:doing', '--json', 'number,title,assignees', '--jq', '.[] | "#\\(.number) \\(.title) [\\([.assignees[].login] | join(","))]"']);
+    section('Blocked', ['issue', 'list', '--label', 'status:blocked']);
+    section('Demo path still open', ['issue', 'list', '--label', 'demo', '--state', 'open']);
+    section(`CI on ${defaultBranch(root)}`, ['run', 'list', '--branch', defaultBranch(root), '--limit', '3']);
+    return EXIT.ok;
+  },
+};
+
+export const lanes = {
+  name: 'lanes',
+  usage: 'lanes',
+  summary: 'print each lane and the paths it owns',
+  group: 'See the team',
+  run() {
+    const { lanes: owned, shared, integratorOnly } = loadLanes(checkoutRoot());
+    for (const [name, lane] of Object.entries(owned)) say(`${name.padEnd(12)} ${lane.paths.join(', ')}`);
+    say(`${'shared'.padEnd(12)} ${shared.join(', ')}`);
+    say(`${'integrator'.padEnd(12)} only: ${integratorOnly.join(', ')}`);
+    return EXIT.ok;
+  },
+};
+
+export const brief = {
+  name: 'brief',
+  usage: 'brief',
+  summary: 'print the session brief Claude gets in this checkout',
+  group: 'See the team',
+  run() {
+    const result = spawnSync(process.execPath, [SESSION_BRIEF], { input: JSON.stringify({ cwd: process.cwd() }), encoding: 'utf8' });
+    try {
+      say(JSON.parse(result.stdout).hookSpecificOutput.additionalContext);
+    } catch {
+      say(result.stdout || result.stderr || 'no brief: run this inside the repo');
+    }
+    return EXIT.ok;
+  },
+};

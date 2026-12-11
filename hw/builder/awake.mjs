@@ -1,0 +1,28 @@
+import { spawn } from 'node:child_process';
+import { IS_WINDOWS, findExecutable } from '../core/proc.mjs';
+
+function windowsKeepAwake(pid) {
+  const script = [
+    "$signature = '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint flags);'",
+    '$power = Add-Type -MemberDefinition $signature -Name Power -Namespace HwAwake -PassThru',
+    `while (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { $null = $power::SetThreadExecutionState(0x80000001); Start-Sleep -Seconds 30 }`,
+  ].join('; ');
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return spawn('powershell', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], { stdio: 'ignore', windowsHide: true });
+}
+
+function linuxKeepAwake(pid) {
+  if (!findExecutable('systemd-inhibit')) return null;
+  const watch = `while kill -0 ${pid} 2>/dev/null; do sleep 30; done`;
+  return spawn('systemd-inhibit', ['--what=sleep:idle', '--who=kuberagents', '--why=hw build is running', '--mode=block', 'sh', '-c', watch], { stdio: 'ignore' });
+}
+
+export function keepAwake(pid) {
+  const child = IS_WINDOWS
+    ? windowsKeepAwake(pid)
+    : process.platform === 'darwin'
+      ? spawn('caffeinate', ['-ims', '-w', String(pid)], { stdio: 'ignore' })
+      : linuxKeepAwake(pid);
+  child?.on('error', () => {});
+  return child;
+}

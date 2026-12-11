@@ -1,29 +1,27 @@
-// Stop hook. Before an agent may say it is done, run the quick check from hw/config.json.
-// If it fails, exit 2 so Claude keeps working and sees the failure output.
-// Only blocks once per stop attempt (stop_hook_active), so it can never loop forever.
-import { currentBranch, defaultBranch, git, loadConfig, readStdinJSON, repoRoot, runShell } from '../../hw/lib.mjs';
+import { loadConfig } from '../../hw/core/config.mjs';
+import { baseRef, git, hasChanges } from '../../hw/core/git.mjs';
+import { giveFeedback, runHook } from '../../hw/core/hook.mjs';
+import { runShell } from '../../hw/core/proc.mjs';
+import { describeLint, lintRepository } from '../../hw/core/rules.mjs';
+import { Workspace } from '../../hw/core/workspace.mjs';
 
-try {
-  const input = readStdinJSON();
-  if (input.stop_hook_active) process.exit(0);
-  const root = repoRoot(input.cwd || process.cwd());
-  if (!root) process.exit(0);
-  const { quickCheck } = loadConfig(root);
-  if (!quickCheck) process.exit(0);
-  if (['main', 'master'].includes(currentBranch(root))) process.exit(0);
-
-  const dirty = git(['status', '--porcelain'], root);
-  const ahead = git(['rev-list', '--count', `origin/${defaultBranch(root)}..HEAD`], root);
-  const changed = (dirty.ok && dirty.out) || (ahead.ok && Number(ahead.out) > 0);
-  if (!changed) process.exit(0);
-
-  const res = runShell(quickCheck, { cwd: root, timeout: 170000 });
-  if (!res.ok) {
-    const tail = res.out.split('\n').slice(-60).join('\n');
-    process.stderr.write(`Quick check failed (${quickCheck}). Fix it before stopping, or explain why it cannot pass:\n${tail}\n`);
-    process.exit(2);
-  }
-} catch {
-  // never trap a session because the check runner itself broke
+function changedSinceBase(root, base) {
+  const ahead = git(['rev-list', '--count', `${base}..HEAD`], { cwd: root });
+  return hasChanges(root) || (ahead.ok && Number(ahead.out) > 0);
 }
-process.exit(0);
+
+runHook((input) => {
+  if (input.stop_hook_active) return 0;
+  const workspace = Workspace.at(input.cwd ?? process.cwd());
+  if (!workspace || workspace.onDefaultBranch) return 0;
+  const base = baseRef(workspace.root);
+  if (!changedSinceBase(workspace.root, base)) return 0;
+  const lint = lintRepository(workspace.root, { base });
+  if (lint.violations.length) return giveFeedback(`${describeLint(lint)}\n\nFix these before you stop.`);
+  const { quickCheck } = loadConfig(workspace.root);
+  if (!quickCheck) return 0;
+  const checked = runShell(quickCheck, { cwd: workspace.root, timeout: 170_000 });
+  if (checked.ok) return 0;
+  const output = checked.out.split('\n').slice(-60).join('\n');
+  return giveFeedback(`Quick check failed (${quickCheck}). Fix it before stopping, or explain why it cannot pass:\n${output}`);
+});

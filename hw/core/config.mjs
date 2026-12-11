@@ -1,0 +1,91 @@
+import path from 'node:path';
+import { readJSON } from './files.mjs';
+
+export const COMMAND_KEYS = ['setup', 'check', 'quickCheck', 'dev'];
+
+const BUILDER_DEFAULTS = Object.freeze({
+  workers: 3,
+  perLane: 1,
+  leaseMinutes: 20,
+  stallGraceMinutes: 5,
+  maxReviewRounds: 3,
+  maxAttempts: 4,
+  auditEvery: 6,
+  auditMaxIssues: 12,
+  completeAfterCleanAudits: 2,
+  pollSeconds: 45,
+  model: '',
+  reviewModel: '',
+  permissionMode: 'auto',
+  takeover: true,
+  keepAwake: true,
+  checkpointMinutes: 10,
+  idleAuditMinutes: 5,
+});
+
+export const RULE_DEFAULTS = Object.freeze({
+  comments: true,
+  allowComments: [],
+  ignore: ['docs/**', '**/migrations/**', '**/vendor/**', '**/generated/**', '**/*.min.*'],
+  bans: [],
+});
+
+const TOP_DEFAULTS = Object.freeze({ setup: '', check: '', quickCheck: '', format: '', dev: '', devPortBase: 3000 });
+
+export function configFile(root) {
+  return path.join(root, 'hw', 'config.json');
+}
+
+export function loadConfig(root) {
+  const raw = readJSON(configFile(root), {});
+  return {
+    ...TOP_DEFAULTS,
+    ...raw,
+    builder: { ...BUILDER_DEFAULTS, ...raw.builder },
+    rules: { ...RULE_DEFAULTS, ...raw.rules },
+  };
+}
+
+function compiles(pattern, flags = '') {
+  try {
+    new RegExp(pattern, String(flags).replace(/[gy]/g, ''));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function configProblems(config, lanes) {
+  const problems = [];
+  for (const key of [...COMMAND_KEYS, 'format']) {
+    if (typeof config[key] !== 'string') problems.push(`hw/config.json: "${key}" must be a command string`);
+  }
+  if (typeof config.format === 'string' && config.format && !config.format.includes('{file}')) {
+    problems.push('hw/config.json: "format" must contain {file} where the edited file goes');
+  }
+  for (const [key, fallback] of Object.entries(BUILDER_DEFAULTS)) {
+    if (typeof config.builder[key] !== typeof fallback) problems.push(`hw/config.json: builder.${key} must be a ${typeof fallback}`);
+  }
+  if (config.builder.workers < 1) problems.push('hw/config.json: builder.workers must be at least 1');
+  if (!['auto', 'acceptEdits', 'dontAsk', 'bypassPermissions'].includes(config.builder.permissionMode)) {
+    problems.push('hw/config.json: builder.permissionMode must be auto, acceptEdits, dontAsk or bypassPermissions');
+  }
+  if (typeof config.rules.comments !== 'boolean') problems.push('hw/config.json: rules.comments must be true or false');
+  for (const pattern of config.rules.allowComments ?? []) {
+    if (!compiles(pattern)) problems.push(`hw/config.json: rules.allowComments has an invalid pattern: ${pattern}`);
+  }
+  for (const [index, ban] of (config.rules.bans ?? []).entries()) {
+    if (!ban || typeof ban.pattern !== 'string' || !compiles(ban.pattern, ban.flags)) problems.push(`hw/config.json: rules.bans[${index}].pattern is not a valid regular expression`);
+    if (ban?.files !== undefined && !Array.isArray(ban.files)) problems.push(`hw/config.json: rules.bans[${index}].files must be a list of globs`);
+    if (!ban || typeof ban.message !== 'string' || !ban.message.trim()) problems.push(`hw/config.json: rules.bans[${index}] needs a message that tells the agent what to do instead`);
+  }
+  if (lanes) {
+    if (!Object.keys(lanes.lanes).length) problems.push('hw/lanes.json: no lanes defined');
+    if (!lanes.lanes.integrator) problems.push('hw/lanes.json: the integrator lane is missing');
+    for (const [name, lane] of Object.entries(lanes.lanes)) {
+      if (!/^[a-z][a-z0-9-]*$/.test(name)) problems.push(`hw/lanes.json: lane "${name}" must be lowercase letters, digits and hyphens`);
+      if (!Array.isArray(lane.paths) || !lane.paths.length) problems.push(`hw/lanes.json: lane "${name}" needs a paths list`);
+    }
+  }
+  return problems;
+}

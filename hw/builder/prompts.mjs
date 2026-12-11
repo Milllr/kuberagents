@@ -53,9 +53,9 @@ export function checkFailedPrompt(output) {
   return `The checks before shipping failed:\n\n${output}\n\nFix the root cause, then ${CHECKS}. Commit, then stop.`;
 }
 
-export function conflictPrompt(output, base) {
-  const detail = output ? `Rebasing on origin/${base} hit conflicts:\n\n${output}\n\n` : `Your PR now conflicts with ${base}. `;
-  return `${detail}Run git fetch origin and git rebase --autostash origin/${base}, resolve every conflict following the /sync skill, then ${CHECKS}. Then stop.`;
+export function conflictPrompt(output, onto) {
+  const detail = output ? `Rebasing on ${onto} hit conflicts:\n\n${output}\n\n` : `Your PR now conflicts with ${onto}. `;
+  return `${detail}Run git fetch origin and git rebase --autostash ${onto}, resolve every conflict following the /sync skill, then ${CHECKS}. Then stop.`;
 }
 
 export function ciFailedPrompt(log) {

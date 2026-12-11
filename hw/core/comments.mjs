@@ -1,5 +1,6 @@
 const IDENTIFIER = /[\p{L}\p{N}_$]/u;
 const REGEX_AFTER_CHARACTERS = '(,=:[!&|?{;+-*%~^>';
+const JSX_TAG_BEFORE = /(?:^|[^\w$.\])])<\/?(?:[A-Za-z][\w.:-]*(?:\s[^<>]*)?\/?)?>$/;
 const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
 const RUBY_REGEX_WORDS = new Set(['if', 'elsif', 'unless', 'while', 'until', 'when', 'and', 'or', 'not', 'return', 'puts', 'then', 'in']);
 const WORD_START = /[\s;&|]/;
@@ -9,7 +10,7 @@ const PHP_REGION = /<\?(?:php\b|=)?([\s\S]*?)(?:\?>|$(?![\s\S]))/g;
 const GENERATED_MARKER = /^(?:\/\/|\/\*|\*|#|--|<!--|;).*(?:@generated\b|\bDO NOT EDIT\b)/;
 
 const SYNTAX = {
-  js: { line: ['//'], lineAfter: /[^:>]/, block: [['/*', '*/']], quotes: ['"', "'"], templates: true, regex: true },
+  js: { line: ['//'], lineAfter: /[^:]/, jsxText: true, block: [['/*', '*/']], quotes: ['"', "'"], templates: true, regex: true },
   c: { ...C_FAMILY, cppRaw: true },
   java: { ...C_FAMILY, multiline: ['"""'] },
   csharp: { ...C_FAMILY, multiline: ['"""'], verbatim: true },
@@ -245,6 +246,7 @@ function scanCode(source, syntax) {
     if (!at(opener)) return false;
     if (opener === '#' && syntax.attributes && at('#[')) return false;
     if (syntax.lineAfter && index > 0 && !syntax.lineAfter.test(source[index - 1])) return false;
+    if (syntax.jsxText && source[index - 1] === '>' && JSX_TAG_BEFORE.test(source.slice(source.lastIndexOf('\n', index - 1) + 1, index))) return false;
     if (syntax.wordStart && index > 0 && !WORD_START.test(source[index - 1])) return false;
     return true;
   };

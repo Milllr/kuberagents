@@ -490,7 +490,7 @@ export function outcomeOf(agent, log, exit, expectedMode) {
   const finished = exit !== null && exit !== undefined;
   if (agent.checksMode && parsed.mode && expectedMode && parsed.mode !== expectedMode) return { ...base, outcome: 'wrong-mode', detail: parsed.mode };
   if (parsed.done) return parsed.ok ? { ...base, outcome: 'success', detail: 'success' } : { ...base, ...classifyFailure(agent, parsed, parsed.error ?? 'error') };
-  if (parsed.code) return { ...base, ...classifyFailure(agent, parsed, parsed.error ?? parsed.code) };
+  if (parsed.code && finished) return { ...base, ...classifyFailure(agent, parsed, parsed.error ?? parsed.code) };
   if (parsed.error && finished && exit !== 0) return { ...base, ...classifyFailure(agent, parsed, parsed.error) };
   if (!String(log ?? '').trim()) return { ...base, outcome: 'not-started', detail: finished ? `exit ${exit} with no output` : 'no output' };
   if (!finished) return { ...base, outcome: 'interrupted', detail: 'no result' };

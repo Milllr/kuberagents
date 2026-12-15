@@ -9,6 +9,7 @@
 
 # dependencies and builds
 node_modules
+/kuba/package-lock.json
 dist/
 build/
 .venv/

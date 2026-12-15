@@ -2,8 +2,14 @@
   "name": "kuba",
   "private": true,
   "type": "module",
-  "main": "kuba.ts",
   "engines": {
     "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.0.2"
   }
 }

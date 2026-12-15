@@ -1,5 +1,5 @@
 #!/bin/sh
 command -v node >/dev/null 2>&1 || exit 0
-node "$(dirname "$0")/../kuba.ts" githook pre-commit || exit $?
+node "$(dirname "$0")/.." githook pre-commit || exit $?
 own="$(git rev-parse --git-common-dir)/hooks/pre-commit"
 if [ -x "$own" ]; then exec "$own" "$@"; fi

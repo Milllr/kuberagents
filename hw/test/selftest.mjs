@@ -125,9 +125,9 @@ function agentAdapters(expect, folder) {
   const codex = resolveAgent('codex', {});
   const codexNew = runArgs(codex, located, options);
   const codexResume = runArgs(codex, located, { ...options, resume: 'thread-1' });
-  expect('agents: Codex runs exec with JSON events, network in its sandbox and the git folder writable', codexNew[0] === 'exec' && codexNew.includes('--json') && codexNew.includes('--approve-for-me') && codexNew.includes('--add-dir') && codexNew.includes('sandbox_workspace_write.network_access=true') && codexNew.at(-1) === '-');
+  expect('agents: Codex runs exec with JSON events, network on and its own reviewer for anything outside the sandbox', codexNew[0] === 'exec' && codexNew.includes('--json') && codexNew.includes('--approve-for-me') && codexNew.includes('sandbox_workspace_write.network_access=true') && codexNew.at(-1) === '-' && runArgs(codex, located, { ...options, mode: 'acceptEdits' }).includes('--approve-for-me'));
   const resumeAt = codexResume.indexOf('resume');
-  expect('agents: Codex resumes its thread by id and keeps its sandbox flags in front of resume', codexResume[resumeAt + 1] === 'thread-1' && codexResume.indexOf('--approve-for-me') < resumeAt && codexResume.indexOf('--add-dir') < resumeAt && codexResume.includes('--output-schema'));
+  expect('agents: Codex resumes its thread by id and keeps its sandbox flags in front of resume', codexResume[resumeAt + 1] === 'thread-1' && codexResume.indexOf('--approve-for-me') < resumeAt && codexResume.includes('--output-schema'));
   const staged = stageRun(codex, { cwd: folder, prompt: 'review it', schema: REVIEW_SCHEMA });
   const written = JSON.parse(fs.readFileSync(path.join(folder, SCHEMA_FILE), 'utf8'));
   expect('agents: a schema for Codex is written in strict form, every object closed and every field listed', staged.schemaFile === SCHEMA_FILE && written.additionalProperties === false && written.properties.findings.items.required.join() === 'file,line,problem,fix' && written.properties.findings.items.properties.fix.type.includes('null'));
@@ -151,6 +151,16 @@ function agentAdapters(expect, folder) {
   expect('runs: an OpenCode run that stopped cleanly succeeds and keeps its session', opencode.outcome === 'success' && opencode.sessionId === 'ses_1' && opencode.parsed.final === 'All done');
   expect('runs: an OpenCode provider key error stops the builder for the account', run('opencode', lines({ type: 'error', sessionID: 'ses_2', error: { name: 'ProviderAuthError', data: { message: 'Invalid API key provided' } } }), 1).outcome === 'account');
   expect('runs: a Copilot rate limit stops the builder', run('copilot', lines({ type: 'session.error', data: { message: 'You hit a rate limit on premium requests' } }), 1).outcome === 'limited');
+  const copilotArgs = runArgs(copilot, located, options);
+  const qwenArgs = runArgs(resolveAgent('qwen', {}), located, options);
+  const aiderArgs = runArgs(resolveAgent('aider', {}), located, options);
+  const goose = resolveAgent('goose', {}).interactive({ prompt: 'plan it', root: folder, worktree: folder, name: 'web_1_x' });
+  expect('agents: Copilot never combines --trust-folder with a session id, Qwen Code may edit and run commands, Aider tests its own edits', !copilotArgs.includes('--trust-folder') && qwenArgs[qwenArgs.indexOf('--approval-mode') + 1] === 'yolo' && aiderArgs.includes('--auto-test') && aiderArgs[aiderArgs.indexOf('--test-cmd') + 1] === 'node hw check');
+  expect('agents: interactive sessions start in plan or read only modes where the agent has one', goose.env?.GOOSE_MODE === 'chat' && resolveAgent('codex', {}).interactive({ prompt: 'p', worktree: folder }).args.includes('read-only') && resolveAgent('aider', {}).interactive({ worktree: folder }).args.includes('ask'));
+  const ampLimit = run('amp', lines({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'Usage limit reached for your plan', session_id: 'T-9' }), 1);
+  const claudeErrors = run('claude', lines({ type: 'system', subtype: 'init', session_id: 's8', permissionMode: 'auto' }, { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Invalid API key'], session_id: 's8' }), 1);
+  const copilotExit = run('copilot', lines({ type: 'session.start', data: { sessionId: 'c-1' } }, { type: 'result', sessionId: 'c-1', exitCode: 1 }), 1);
+  expect('runs: error text comes from Amp and Claude result errors, and Copilot reports its own exit code', ampLimit.outcome === 'limited' && claudeErrors.outcome === 'account' && copilotExit.outcome === 'error');
   expect('runs: Qwen Code and Amp speak the Claude stream', run('qwen', lines({ type: 'system', subtype: 'init', session_id: 'q-1' }, { type: 'result', subtype: 'success', is_error: false, session_id: 'q-1', result: 'ok' }), 0).sessionId === 'q-1' && run('amp', lines({ type: 'result', subtype: 'success', is_error: false, session_id: 'T-1', result: 'ok' }), 0).outcome === 'success');
   expect('runs: Droid prints one JSON object at the end, even after other output', run('droid', `warming up\n${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'd-1' }, null, 2)}`, 0).sessionId === 'd-1');
   expect('runs: a plain agent that exits 0 succeeds', run('aider', 'Applied edit to apps/web/a.ts', 0).outcome === 'success');

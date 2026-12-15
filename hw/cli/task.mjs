@@ -78,11 +78,13 @@ function openAgent(root, worktree, { lane, issue, agentId }) {
   const located = locateAgent(agent) ?? fail(`${agent.name} is not on PATH. Install it: ${installHint(agent)}`);
   const prompt = planModePrompt(issue, lane);
   keepOutOfGit(agent, git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root }).out);
-  const { cwd, args } = agent.interactive({ prompt, root, worktree: worktree.path, name: worktree.name });
-  const spec = launchSpec(located.file, [...located.prefix, ...args]);
+  const session = agent.interactive({ prompt, root, worktree: worktree.path, name: worktree.name });
+  const spec = launchSpec(located.file, [...located.prefix, ...session.args]);
   say(`\nOpening ${agent.name} in ${worktree.name}, plan first ...\n`);
-  if (!args.includes(prompt)) say(`Send this as your first message:\n\n${prompt}\n`);
-  const env = { ...process.env, HW_LANE: lane, HW_ISSUE: String(issue) };
+  if (!session.args.includes(prompt)) say(`Send this as your first message:\n\n${prompt}\n`);
+  if (agent.afterPlan) say(`${agent.afterPlan}\n`);
+  const cwd = session.cwd;
+  const env = { ...process.env, ...session.env, HW_LANE: lane, HW_ISSUE: String(issue) };
   if (agent.hooks) {
     const opened = spawnSync(spec.command, spec.args, { cwd, stdio: 'inherit', windowsVerbatimArguments: spec.verbatim, env });
     return opened.status ?? EXIT.ok;

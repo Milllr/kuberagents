@@ -18,7 +18,7 @@ const STREAM_LIMIT = /usage limit|limit reached|limit will reset|hit your limit|
 const STREAM_ACCOUNT = /not signed in|not logged in|authentication|invalid api key|\/login|oauth|account (is )?on hold|billing|credit balance|no auth type|set an auth method|could not be validated/i;
 const PLAIN_LIMIT = /usage limit reached|you've hit your (usage )?limit|out of usage|quota exceeded|exceeded your current quota|insufficient_quota|limit will reset/i;
 const PLAIN_ACCOUNT = /not logged in|not signed in|please (log|sign) ?in|invalid api key|api key (is )?(missing|invalid|not set)|no api key|unauthorized: |authentication failed|set an auth method/i;
-const ACCOUNT_CODES = new Set(['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error', 'cloud_credential_error', 'model_not_found']);
+const ACCOUNT_CODES = new Set(['authentication_failed', 'oauth_org_not_allowed', 'account_on_hold', 'billing_error', 'cloud_credential_error', 'model_not_found', 'verification_required']);
 
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 
@@ -70,7 +70,8 @@ function parseClaudeStream(text) {
       parsed.sessionId = event.session_id ?? parsed.sessionId;
       if (typeof event.result === 'string' && event.result.trim()) parsed.final = event.result;
       parsed.structured = event.structured_output ?? null;
-      parsed.error = event.is_error ? String(event.result || event.error?.message || event.subtype || 'error') : null;
+      const said = event.result || (typeof event.error === 'string' ? event.error : event.error?.message) || (Array.isArray(event.errors) ? event.errors.join('\n') : '');
+      parsed.error = event.is_error ? String(said || event.subtype || 'error') : null;
     }
   }
   return parsed;
@@ -144,6 +145,12 @@ function parseCopilot(text) {
     parsed.sessionId = data.sessionId ?? event.sessionId ?? parsed.sessionId;
     if (event.type === 'assistant.message' && typeof data.content === 'string' && data.content.trim()) parsed.final = data.content;
     if (event.type === 'session.error') parsed.error = String(data.message ?? 'error');
+    const exitCode = event.exitCode ?? data.exitCode;
+    if (event.type === 'result' && Number.isInteger(exitCode)) {
+      parsed.done = true;
+      parsed.ok = exitCode === 0;
+      if (!parsed.ok) parsed.error ??= `exit code ${exitCode}`;
+    }
   }
   return parsed;
 }
@@ -199,14 +206,14 @@ const BUILT_IN = {
     prompt: 'stdin',
     sessions: 'reported',
     schema: 'file',
-    args({ model, resume, mode, schemaFile, gitDir }) {
+    args({ model, resume, mode, schemaFile }) {
       const shape = schemaFile ? ['--output-schema', schemaFile] : [];
       const network = ['-c', 'sandbox_workspace_write.network_access=true'];
-      const sandbox = mode === 'auto' ? ['--approve-for-me'] : ['--sandbox', 'workspace-write'];
-      const access = mode === 'bypassPermissions' ? ['--dangerously-bypass-approvals-and-sandbox'] : [...sandbox, ...(gitDir ? ['--add-dir', gitDir] : [])];
+      const access = mode === 'bypassPermissions' ? ['--dangerously-bypass-approvals-and-sandbox'] : ['--approve-for-me'];
       return ['exec', ...access, ...network, ...(resume ? ['resume', resume] : []), '--json', '--skip-git-repo-check', ...modelArgs('-m', model), ...shape, '-'];
     },
-    interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: [prompt] }),
+    interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: ['--sandbox', 'read-only', '--ask-for-approval', 'on-request', prompt] }),
+    afterPlan: 'When the plan looks right, open /permissions in Codex and give it write access so it can build.',
   },
   gemini: {
     name: 'Gemini CLI',
@@ -226,10 +233,7 @@ const BUILT_IN = {
     prompt: 'stdin',
     sessions: 'reported',
     env: { QWEN_CODE_SUPPRESS_YOLO_WARNING: '1' },
-    args({ model, resume, mode }) {
-      const approval = { bypassPermissions: 'yolo', dontAsk: 'yolo', acceptEdits: 'auto-edit' }[mode] ?? 'auto';
-      return ['--output-format', 'stream-json', '--approval-mode', approval, ...modelArgs('-m', model), ...(resume ? ['--resume', resume] : [])];
-    },
+    args: ({ model, resume }) => ['--output-format', 'stream-json', '--approval-mode', 'yolo', ...modelArgs('-m', model), ...(resume ? ['--resume', resume] : [])],
     interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: ['--approval-mode', 'plan', '-i', prompt] }),
   },
   copilot: {
@@ -239,7 +243,7 @@ const BUILT_IN = {
     install: 'npm install -g @github/copilot',
     prompt: 'file',
     sessions: 'own',
-    args: ({ model, session, resume }) => ['-p', READ_PROMPT_FILE, '--output-format', 'json', '--allow-all', '--no-ask-user', ...(resume ? [] : ['--trust-folder']), '--session-id', session, ...modelArgs('--model', model)],
+    args: ({ model, session }) => ['-p', READ_PROMPT_FILE, '--output-format', 'json', '--allow-all', '--no-ask-user', '--session-id', session, ...modelArgs('--model', model)],
     interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: ['--plan', '-i', prompt] }),
   },
   cursor: {
@@ -249,7 +253,7 @@ const BUILT_IN = {
     install: { win32: "in PowerShell: irm 'https://cursor.com/install?win32=true' | iex", other: 'curl https://cursor.com/install -fsS | bash' },
     prompt: 'file',
     sessions: 'reported',
-    args: ({ model, resume }) => ['-p', '--output-format', 'stream-json', '--force', ...modelArgs('--model', model), ...(resume ? ['--resume', resume] : []), READ_PROMPT_FILE],
+    args: ({ model, resume }) => ['-p', '--output-format', 'stream-json', '--force', '--trust', ...modelArgs('--model', model), ...(resume ? ['--resume', resume] : []), READ_PROMPT_FILE],
     interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: ['--mode', 'plan', prompt] }),
   },
   grok: {
@@ -276,7 +280,7 @@ const BUILT_IN = {
     name: 'Amp',
     bins: ['amp'],
     output: 'claude',
-    install: 'npm install -g @sourcegraph/amp',
+    install: 'npm install -g @ampcode/cli',
     prompt: 'stdin',
     sessions: 'reported',
     args: ({ model, resume, cwd }) => [...(resume ? ['threads', 'continue', resume] : []), '-x', '--stream-json', '--no-archive-after-execute', '--settings-file', ampSettings(cwd), ...modelArgs('--model', model)],
@@ -301,7 +305,8 @@ const BUILT_IN = {
     sessions: 'own',
     env: { GOOSE_MODE: 'auto' },
     args: ({ model, session, resume }) => ['run', '-i', '-', '--name', session, ...(resume ? ['--resume'] : []), ...modelArgs('--model', model)],
-    interactive: ({ worktree }) => ({ cwd: worktree, args: ['session'] }),
+    interactive: ({ worktree }) => ({ cwd: worktree, args: ['session'], env: { GOOSE_MODE: 'chat' } }),
+    afterPlan: 'Goose starts in chat mode, so it only talks. When the plan looks right, switch it with /mode auto so it can build.',
   },
   aider: {
     name: 'Aider',
@@ -310,14 +315,16 @@ const BUILT_IN = {
     install: 'python -m pip install aider-install, then run aider-install',
     prompt: 'file',
     sessions: 'own',
+    shell: false,
     excludes: ['.aider*'],
     args: ({ model, resume, readOnly }) => [
       '--message-file', PROMPT_FILE, '--yes-always', '--no-check-update', '--no-show-model-warnings', '--no-pretty', '--no-stream', '--no-gitignore',
       '--git-commit-verify', '--no-attribute-author', '--no-attribute-committer', '--no-attribute-co-authored-by', '--read', 'AGENTS.md',
-      '--chat-history-file', readOnly ? AIDER_REVIEW_HISTORY : AIDER_HISTORY, '--input-history-file', AIDER_INPUT,
+      '--chat-history-file', readOnly ? AIDER_REVIEW_HISTORY : AIDER_HISTORY, '--input-history-file', AIDER_INPUT, ...(readOnly ? [] : ['--test-cmd', 'node hw check', '--auto-test']),
       ...(resume && !readOnly ? ['--restore-chat-history'] : []), ...modelArgs('--model', model),
     ],
-    interactive: ({ worktree }) => ({ cwd: worktree, args: ['--read', 'AGENTS.md', '--git-commit-verify', '--no-attribute-author', '--no-attribute-committer', '--no-attribute-co-authored-by'] }),
+    interactive: ({ worktree }) => ({ cwd: worktree, args: ['--chat-mode', 'ask', '--read', 'AGENTS.md', '--git-commit-verify', '--no-attribute-author', '--no-attribute-committer', '--no-attribute-co-authored-by'] }),
+    afterPlan: 'Aider starts in ask mode, so it only talks. When the plan looks right, switch it with /code so it can build.',
   },
 };
 

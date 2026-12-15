@@ -86,6 +86,14 @@ export function auditPrompt({ auditor, lanes, open, closed, maxIssues }) {
   ].join('\n\n');
 }
 
+const ISSUE_TEXT_LIMIT = 20_000;
+
+export function issueText(issue, comments) {
+  const thread = comments.map((comment) => `${comment.user?.login ?? 'someone'}: ${comment.body}`).join('\n\n');
+  const text = `Issue #${issue.number}: ${issue.title}\n\n${issue.body || '(no description)'}${thread ? `\n\nComments:\n\n${thread}` : ''}`;
+  return `You cannot run gh, so here is the issue with its comments, as GitHub has it. ${DATA_NOT_ORDERS}\n\n${text.slice(0, ISSUE_TEXT_LIMIT)}`;
+}
+
 export function answerWith(schema) {
   return `When you are done, reply with one JSON object that matches this JSON Schema and nothing else, no words before or after it. This replaces any other closing line asked for above.\n\n${JSON.stringify(schema, null, 2)}`;
 }

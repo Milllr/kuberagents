@@ -14,6 +14,8 @@ import { laneNames, loadLanes } from '../core/lanes.mjs';
 import { pidAlive, run } from '../core/proc.mjs';
 import { humanWork, remainingWork, startable, takeovers } from '../core/schedule.mjs';
 import { ACTIVE_STATUSES, CONTROL, MARKERS, STATUS, formatHwBlock, issueMeta } from '../core/tasks.mjs';
+
+const KIT_COMMENT = new RegExp(`^(${Object.values(MARKERS).map((marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`);
 import { openTaskWorktree, removeTaskWorktree, worktreesOf } from '../core/worktree.mjs';
 import { keepAwake } from './awake.mjs';
 import * as prompts from './prompts.mjs';
@@ -164,7 +166,8 @@ export class Builder {
       commitAll(task.worktree, `chore(${task.lane}): work so far (#${task.issue})`);
       task.snapshot = snapshot(task.worktree);
     }
-    const full = schema && needsVerdictInstructions(agent) ? `${prompt}\n\n${prompts.answerWith(schema)}` : prompt;
+    const withIssue = agent.shell === false && task.issue && ['build', 'review'].includes(task.stage) ? `${prompt}\n\n${this.issueText(task)}` : prompt;
+    const full = schema && needsVerdictInstructions(agent) ? `${withIssue}\n\n${prompts.answerWith(schema)}` : withIssue;
     const { input, schemaFile } = stageRun(agent, { cwd: task.worktree, prompt: full, schema, gitDir: this.gitDir });
     const args = runArgs(agent, located, { model, resume: resuming, session, mode: settings.permissionMode, readOnly, schema, schemaFile, gitDir: this.gitDir, cwd: task.worktree });
     const logFile = path.join(this.dir, 'logs', `${task.key}-${task.stage}-${Date.now()}.log`);
@@ -181,6 +184,12 @@ export class Builder {
     this.save();
     const resumed = resuming ? ' (resumed)' : '';
     log(task.issue ? `${task.key}: ${task.stage}${resumed} started with ${agent.name}` : `${task.stage} started with ${agent.name}`);
+  }
+
+  issueText(task) {
+    const issue = this.github.issue(task.issue) ?? { number: task.issue, title: task.title, body: '' };
+    const comments = (this.github.comments(task.issue) ?? []).filter((comment) => !KIT_COMMENT.test(comment.body ?? ''));
+    return prompts.issueText(issue, comments);
   }
 
   launchReview(task) {
@@ -326,6 +335,10 @@ export class Builder {
   }
 
   mergeRound(task, stage, prompt) {
+    if (stage === 'conflict' && this.worker.shell === false) {
+      this.github.editIssue(task.issue, { add: ['human'] });
+      return this.block(task, `its branch conflicts with ${this.base()}, and ${this.worker.name} cannot run git to rebase it, so a person resolves it with node hw new ${task.issue}`);
+    }
     task.mergeRounds = (task.mergeRounds ?? 0) + 1;
     if (task.mergeRounds > this.settings.maxAttempts) return this.block(task, `its PR still could not merge after ${task.mergeRounds - 1} rounds of fixes`);
     task.stage = stage;

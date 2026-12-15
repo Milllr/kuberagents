@@ -12,10 +12,12 @@ const flagText = (name) => (fs.existsSync(flag(name)) ? fs.readFileSync(flag(nam
 const callsFile = path.join(folder, 'agent-calls.jsonl');
 const valueOf = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const issue = process.env.HW_ISSUE;
+const sessionsFile = path.join(folder, 'sessions.txt');
+const knownSessions = () => (fs.existsSync(sessionsFile) ? fs.readFileSync(sessionsFile, 'utf8').split('\n').filter(Boolean) : []);
 
 const RESUMED = {
   codex: () => (args.includes('resume') ? args[args.indexOf('resume') + 1] : undefined),
-  copilot: () => (args.includes('--trust-folder') ? undefined : valueOf('--session-id')),
+  copilot: () => (knownSessions().includes(valueOf('--session-id')) ? valueOf('--session-id') : undefined),
   opencode: () => valueOf('--session'),
   amp: () => (args[0] === 'threads' && args[1] === 'continue' ? args[2] : undefined),
   droid: () => valueOf('--session-id'),
@@ -34,6 +36,7 @@ const FORMAT = { claude: 'claude', qwen: 'claude', cursor: 'claude', amp: 'claud
 const resumed = (RESUMED[agent] ?? (() => valueOf('--resume')))() ?? null;
 const session = resumed ?? OWN_SESSION[agent]?.() ?? `session-${issue || 'audit'}-${Date.now()}`;
 const format = FORMAT[agent] ?? 'plain';
+fs.appendFileSync(sessionsFile, `${session}\n`);
 
 function kindOfRun() {
   const schema = valueOf('--json-schema');

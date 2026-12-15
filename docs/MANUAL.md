@@ -155,17 +155,17 @@ Each laptop can use a different agent, and the builder can build with one and re
 | Agent | Name | How the builder runs it |
 | --- | --- | --- |
 | Claude Code | `claude` | `claude -p` with stream JSON, a JSON schema for reviews, sessions resume |
-| Codex | `codex` | `codex exec --json` in its workspace sandbox with network and the git folder writable, a strict output schema for reviews, threads resume |
+| Codex | `codex` | `codex exec --json` in its workspace sandbox with network on and `--approve-for-me`, a strict output schema for reviews, threads resume |
 | Gemini CLI | `gemini` | `gemini -p` with stream JSON and YOLO approvals, sessions resume |
-| Qwen Code | `qwen` | Headless stream JSON in its auto approval mode, sessions resume |
+| Qwen Code | `qwen` | Headless stream JSON in YOLO approval mode, since its other headless modes cannot edit or run commands, sessions resume |
 | GitHub Copilot CLI | `copilot` | `copilot -p` with JSON output, `--allow-all` and a session id kuberagents picks |
-| Cursor CLI | `cursor` | `cursor-agent -p --force` with stream JSON, chats resume |
+| Cursor CLI | `cursor` | `cursor-agent -p --force --trust` with stream JSON, chats resume |
 | Grok Build | `grok` | `grok -p --always-approve` with a session id kuberagents picks |
 | OpenCode | `opencode` | `opencode run --format json --auto`, sessions resume |
 | Amp | `amp` | `amp -x --stream-json` with a settings file that allows its tools and turns its credit lines off, threads resume |
 | Factory Droid | `droid` | `droid exec --auto medium` with JSON output, sessions resume |
-| Goose | `goose` | `goose run` in auto mode with a named session |
-| Aider | `aider` | `aider --message-file --yes-always`, its git hooks on and its credit lines off, chat history restored |
+| Goose | `goose` | `goose run` in auto mode with a named session; people start in chat mode |
+| Aider | `aider` | `aider --message-file --yes-always` with `node hw check` as its test command, its git hooks on and its credit lines off, chat history restored |
 
 Which one runs: `--agent` on the command, then `HW_AGENT`, then `git config hw.agent` on this laptop (`node hw setup --agent codex` sets it), then `builder.agent` in hw/config.json for the team, then Claude Code. `builder.reviewAgent` or `--review-agent` picks the reviewer.
 
@@ -187,11 +187,13 @@ What every agent gets:
 * Reviews that cannot change the work: the builder commits the work first, a review or audit run can neither commit nor push, and the builder undoes anything a reviewer leaves behind. An agent without a schema option is told the exact JSON to answer with, and a reply with more than one answer counts as none.
 * Heartbeats and checkpoints: the builder posts them for its workers, and `node hw new` and `node hw next` post them while the worktree changes.
 
+Two agents need a note. Codex keeps .git read only inside its sandbox, so its commits and rebases go through its own automatic reviewer; set `builder.permissionMode` to `bypassPermissions` to run it without the sandbox. Aider cannot run shell commands unattended, so the builder puts the issue and its comments in Aider's prompt, Aider checks its edits with `node hw check`, and a branch that conflicts with main goes to a person.
+
 Only Claude Code also has hooks around each tool call: lanes before an edit, the git guard before a command, lint findings after an edit and the quick check before it stops. Other agents meet the lane and main rules at commit, and the code rules and the check at `node hw ship` and in CI.
 
 ## How it's tested
 
-* `node hw selftest`: 232 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (233 on Windows, which adds a real .cmd round trip)
+* `node hw selftest`: 235 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (236 on Windows, which adds a real .cmd round trip)
 * `node hw simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
 * CI runs the self test and the simulation on Linux, macOS and Windows, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
 * No dependencies: one Node command line, git worktrees, GitHub and the agent you already use

@@ -8,7 +8,7 @@
 !.env.example
 
 # dependencies and builds
-node_modules/
+node_modules
 dist/
 build/
 .venv/

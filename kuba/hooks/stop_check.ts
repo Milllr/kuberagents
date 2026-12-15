@@ -5,7 +5,7 @@ import { runShell } from '../core/proc.ts';
 import { describeLint, lintRepository } from '../core/rules.ts';
 import { Workspace } from '../core/workspace.ts';
 
-function changedSinceBase(root, base) {
+function changedSinceBase(root: string, base: string) {
   const ahead = git(['rev-list', '--count', `${base}..HEAD`], { cwd: root });
   return hasChanges(root) || (ahead.ok && Number(ahead.out) > 0);
 }

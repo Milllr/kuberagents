@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { FakeDatabase, FakeIssue, FakePull } from './fake-db.ts';
 
-const DATABASE = process.env.KUBA_FAKE_DB;
+const DATABASE = process.env.KUBA_FAKE_DB ?? '';
 const LOCK = `${DATABASE}.lock`;
 const STALE_LOCK_MS = 15_000;
 const args = process.argv.slice(2);
 
-function holdDatabase() {
+function holdDatabase(): void {
   for (;;) {
     try {
       fs.mkdirSync(LOCK);
@@ -25,35 +26,37 @@ function holdDatabase() {
 }
 
 holdDatabase();
-const database = JSON.parse(fs.readFileSync(DATABASE, 'utf8'));
+const database = JSON.parse(fs.readFileSync(DATABASE, 'utf8')) as FakeDatabase;
 const now = () => new Date().toISOString();
 const stdin = () => fs.readFileSync(0, 'utf8');
-const option = (name) => {
+const option = (name: string) => {
   const index = args.indexOf(name);
   return index === -1 ? undefined : args[index + 1];
 };
-const every = (name) => args.flatMap((arg, index) => (arg === name ? [args[index + 1]] : []));
-const print = (value) => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value));
-const fields = (record, names) => Object.fromEntries((names ?? '').split(',').filter(Boolean).map((name) => [name, record[name]]));
-const shown = (issue) => ({ ...issue, labels: issue.labels.map((name) => ({ name })), assignees: issue.assignees.map((login) => ({ login })) });
+const every = (name: string) => args.flatMap((arg, index) => (arg === name ? [args[index + 1] ?? ''] : []));
+const print = (value: unknown): void => {
+  process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value));
+};
+const fields = (record: object, names: string | undefined) => Object.fromEntries((names ?? '').split(',').filter(Boolean).map((name) => [name, (record as Record<string, unknown>)[name]]));
+const shown = (issue: FakeIssue) => ({ ...issue, labels: issue.labels.map((name) => ({ name })), assignees: issue.assignees.map((login) => ({ login })) });
 const save = () => {
   fs.writeFileSync(`${DATABASE}.next`, JSON.stringify(database, null, 2));
   fs.renameSync(`${DATABASE}.next`, DATABASE);
 };
-const findIssue = (number) => database.issues.find((issue) => issue.number === Number(number));
+const findIssue = (number: string | number | undefined) => database.issues.find((issue) => issue.number === Number(number));
 const bodyFrom = () => (option('--body-file') === '-' ? stdin() : (option('--body') ?? ''));
-const login = (who) => (who === '@me' ? database.me : who);
-const flagText = (name) => {
+const login = (who: string) => (who === '@me' ? database.me : who);
+const flagText = (name: string) => {
   try {
     return fs.readFileSync(path.join(path.dirname(DATABASE), `${name}.flag`), 'utf8').trim();
   } catch {
     return '';
   }
 };
-const issueOfBranch = (branch) => /\/(\d+)_/.exec(branch ?? '')?.[1] ?? '';
-const green = (pull) => (pull.statusCheckRollup ?? []).every((check) => check.conclusion === 'SUCCESS');
+const issueOfBranch = (branch: string | undefined) => /\/(\d+)_/.exec(branch ?? '')?.[1] ?? '';
+const green = (pull: FakePull) => (pull.statusCheckRollup ?? []).every((check) => check.conclusion === 'SUCCESS');
 
-function branchHead(branch) {
+function branchHead(branch: string | undefined): string {
   try {
     return execFileSync('git', ['--git-dir', database.origin, 'rev-parse', `refs/heads/${branch}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch {
@@ -61,7 +64,7 @@ function branchHead(branch) {
   }
 }
 
-function mergePull(pull) {
+function mergePull(pull: FakePull): void {
   Object.assign(pull, { state: 'MERGED', mergedAt: now() });
   for (const closes of pull.body.matchAll(/closes #(\d+)/gi)) {
     const issue = findIssue(closes[1]);
@@ -70,19 +73,19 @@ function mergePull(pull) {
   database.merged.push(pull.headRefName);
 }
 
-function startChecks(pull) {
+function startChecks(pull: FakePull): void {
   pull.statusCheckRollup = [{ state: 'PENDING' }];
   pull.checksRunning = true;
 }
 
-function finishChecks(pull) {
+function finishChecks(pull: FakePull): void {
   const failing = [flagText('cibroken'), flagText('ciflaky')].includes(issueOfBranch(pull.headRefName)) && !pull.checkedBefore;
   Object.assign(pull, { checksRunning: false, checkedBefore: true, statusCheckRollup: [{ conclusion: failing ? 'FAILURE' : 'SUCCESS' }] });
   if (failing) database.runs.push({ databaseId: ++database.seq, branch: pull.headRefName, headSha: pull.headRefOid, conclusion: 'failure' });
   if (pull.autoMergeRequest && green(pull)) mergePull(pull);
 }
 
-function refresh(pull) {
+function refresh(pull: FakePull): void {
   if (pull.state !== 'OPEN') return;
   if (pull.checksRunning) return finishChecks(pull);
   const sha = branchHead(pull.headRefName);
@@ -91,19 +94,19 @@ function refresh(pull) {
   startChecks(pull);
 }
 
-function page(items, target) {
+function page<T>(items: T[], target: string): T[] {
   const query = new URLSearchParams(target.split('?')[1] ?? '');
   const size = Number(query.get('per_page') ?? 30);
   const number = Number(query.get('page') ?? 1);
   return items.slice((number - 1) * size, number * size);
 }
 
-function recordAssignment(issue, kind, who, at = now()) {
+function recordAssignment(issue: FakeIssue, kind: string, who: string, at = now()): void {
   database.events.push({ id: ++database.seq, issue: issue.number, event: kind, assignee: { login: who }, created_at: at });
 }
 
-function api() {
-  const target = args.find((arg) => arg.startsWith('repos/') || arg === 'user');
+function api(): void {
+  const target = args.find((arg) => arg.startsWith('repos/') || arg === 'user') ?? '';
   if (target === 'user') return print(database.me);
   const comments = /issues\/(\d+)\/comments/.exec(target);
   if (comments) return print(page(database.comments.filter((comment) => comment.issue === Number(comments[1])), target));
@@ -119,7 +122,7 @@ function api() {
   return print('[]');
 }
 
-function editIssue(issue) {
+function editIssue(issue: FakeIssue): void {
   for (const label of every('--add-label')) if (!issue.labels.includes(label)) issue.labels.push(label);
   for (const label of every('--remove-label')) issue.labels = issue.labels.filter((entry) => entry !== label);
   for (const who of every('--remove-assignee').map(login)) {
@@ -140,7 +143,7 @@ function editIssue(issue) {
   issue.updatedAt = now();
 }
 
-function issueCommand(action) {
+function issueCommand(action: string | undefined): void {
   if (action === 'list') {
     const state = (option('--state') ?? 'open').toUpperCase();
     const label = option('--label');
@@ -149,12 +152,12 @@ function issueCommand(action) {
   }
   if (action === 'create') {
     const number = ++database.issueSeq;
-    database.issues.push({ number, title: option('--title'), body: bodyFrom(), labels: every('--label'), assignees: [], state: 'OPEN', updatedAt: now() });
+    database.issues.push({ number, title: option('--title') ?? '', body: bodyFrom(), labels: every('--label'), assignees: [], state: 'OPEN', updatedAt: now() });
     save();
     return print(`https://github.com/team/hack/issues/${number}`);
   }
   const issue = findIssue(args[2]);
-  if (!issue) process.exit(1);
+  if (!issue) return process.exit(1);
   if (action === 'view') return print(option('--json') ? fields(shown(issue), option('--json')) : `${issue.title}\n\n${issue.body}`);
   if (action === 'edit') editIssue(issue);
   if (action === 'comment') database.comments.push({ id: ++database.seq, issue: issue.number, body: bodyFrom(), created_at: now(), updated_at: now() });
@@ -163,7 +166,7 @@ function issueCommand(action) {
   return print(action === 'comment' ? `https://github.com/team/hack/issues/${issue.number}#comment` : '');
 }
 
-function pullRequestCommand(action) {
+function pullRequestCommand(action: string | undefined): void {
   if (action === 'list') {
     const head = option('--head');
     const state = (option('--state') ?? 'open').toUpperCase();
@@ -175,14 +178,14 @@ function pullRequestCommand(action) {
   if (action === 'create') {
     const number = ++database.issueSeq;
     const url = `https://github.com/team/hack/pull/${number}`;
-    const pull = { number, title: option('--title'), body: bodyFrom(), headRefName: option('--head'), headRefOid: branchHead(option('--head')), state: 'OPEN', url, autoMergeRequest: null, mergeable: 'MERGEABLE' };
+    const pull: FakePull = { number, title: option('--title') ?? '', body: bodyFrom(), headRefName: option('--head') ?? '', headRefOid: branchHead(option('--head')), state: 'OPEN', url, autoMergeRequest: null, mergeable: 'MERGEABLE' };
     database.prs.push(pull);
     startChecks(pull);
     save();
     return print(url);
   }
   const pull = database.prs.find((entry) => entry.number === Number(args[2]));
-  if (!pull) process.exit(1);
+  if (!pull) return process.exit(1);
   if (action === 'edit') pull.body = bodyFrom();
   if (action === 'merge' && args.includes('--auto') && !green(pull)) pull.autoMergeRequest = { mergeMethod: 'SQUASH' };
   else if (action === 'merge') mergePull(pull);
@@ -190,13 +193,13 @@ function pullRequestCommand(action) {
   return print('');
 }
 
-function runCommand(action) {
+function runCommand(action: string | undefined): void {
   if (action === 'list') {
     const branch = option('--branch');
     return print(database.runs.filter((entry) => !branch || entry.branch === branch).reverse().map((entry) => fields(entry, option('--json'))));
   }
   const entry = database.runs.find((candidate) => candidate.databaseId === Number(args[2]));
-  if (!entry) process.exit(1);
+  if (!entry) return process.exit(1);
   if (action === 'view') return print('FAIL apps/api/items.test.ts\n  GET /items: expected 200, got 500\n');
   if (action === 'rerun') {
     entry.conclusion = 'success';

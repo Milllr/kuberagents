@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJSON } from './files.ts';
-import { spawnDetached } from './proc.ts';
+import { spawnDetached, type Env } from './proc.ts';
 
 export const BEAT_MS = 5 * 60e3;
 
-export function claimBeat(main, issue, checkpointMinutes, now = Date.now()) {
+type Beats = { beat: number; checkpoint: number };
+
+export function claimBeat(main: string, issue: number, checkpointMinutes: number, now = Date.now()): { beat: boolean; checkpoint: boolean } | null {
   const file = path.join(main, '.kuba', 'hb', `${issue}.json`);
-  const last = { beat: 0, checkpoint: 0, ...readJSON(file, {}) };
+  const last: Beats = { beat: 0, checkpoint: 0, ...readJSON<Partial<Beats>>(file, {}) };
   const beat = now - last.beat > BEAT_MS;
   const checkpoint = checkpointMinutes > 0 && now - last.checkpoint > checkpointMinutes * 60e3;
   if (!beat && !checkpoint) return null;
@@ -16,12 +18,12 @@ export function claimBeat(main, issue, checkpointMinutes, now = Date.now()) {
   return { beat, checkpoint };
 }
 
-export function resetBeat(main, issue) {
+export function resetBeat(main: string, issue: number): void {
   fs.mkdirSync(path.join(main, '.kuba', 'hb'), { recursive: true });
   fs.writeFileSync(path.join(main, '.kuba', 'hb', `${issue}.json`), JSON.stringify({ beat: 0, checkpoint: 0 }));
 }
 
-export function sendBeat({ main, cwd, issue, checkpoint, env = process.env }) {
+export function sendBeat({ main, cwd, issue, checkpoint, env = process.env }: { main: string; cwd: string; issue: number; checkpoint: boolean; env?: Env }): void {
   const args = [path.join(main, 'kuba', 'kuba.ts'), 'heartbeat', '--issue', String(issue), ...(checkpoint ? ['--checkpoint'] : [])];
   spawnDetached(process.execPath, args, { cwd, env });
 }

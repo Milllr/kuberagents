@@ -1,7 +1,8 @@
 import { EXIT, usage } from '../core/errors.ts';
 import { say } from './output.ts';
+import { defineCommand } from './command.ts';
 
-export const build = {
+export const build = defineCommand({
   name: 'build',
   usage: 'build [status] [--agent <name>] [--review-agent <name>] [--once] [--force]',
   summary: 'run the autonomous builder until the project is complete; status shows what it is doing',
@@ -18,4 +19,4 @@ export const build = {
     await builder.run();
     return EXIT.ok;
   },
-};
+});

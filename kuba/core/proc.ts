@@ -1,13 +1,24 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess, type StdioOptions } from 'node:child_process';
 import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { errorCode } from './errors.ts';
 
 export const IS_WINDOWS = process.platform === 'win32';
 
 const LINE_BREAK = /[\r\n]/;
 
-export function run(command, args = [], { cwd, timeout = 30_000, env = process.env, input, verbatim = false } = {}) {
+export type Env = NodeJS.ProcessEnv;
+
+export type RunResult = { ok: boolean; code: number | null; out: string; err: string };
+
+export type RunOptions = { cwd?: string; timeout?: number; env?: Env; input?: string; verbatim?: boolean };
+
+export type ShellResult = { ok: boolean; code: number | null; out: string };
+
+export type ShellOptions = { cwd?: string; timeout?: number; env?: Env; inherit?: boolean };
+
+export function run(command: string, args: readonly string[] = [], { cwd, timeout = 30_000, env = process.env, input, verbatim = false }: RunOptions = {}): RunResult {
   const result = spawnSync(command, args, {
     cwd,
     env,
@@ -26,7 +37,7 @@ export function run(command, args = [], { cwd, timeout = 30_000, env = process.e
   };
 }
 
-export function runShell(line, { cwd, timeout = 600_000, env = process.env, inherit = false } = {}) {
+export function runShell(line: string, { cwd, timeout = 600_000, env = process.env, inherit = false }: ShellOptions = {}): ShellResult {
   const result = spawnSync(line, {
     cwd,
     env,
@@ -44,12 +55,12 @@ export function runShell(line, { cwd, timeout = 600_000, env = process.env, inhe
   };
 }
 
-export function quoteForShell(value) {
+export function quoteForShell(value: string): string {
   if (IS_WINDOWS) return `"${neutralizePercent(String(value).replace(/"/g, '""'))}"`;
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
-function isFile(candidate) {
+function isFile(candidate: string): boolean {
   try {
     return statSync(candidate).isFile();
   } catch {
@@ -57,7 +68,7 @@ function isFile(candidate) {
   }
 }
 
-export function findExecutable(name, env = process.env) {
+export function findExecutable(name: string, env: Env = process.env): string | null {
   const searchPath = env.PATH ?? env.Path ?? '';
   const extensions = IS_WINDOWS ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean) : [''];
   for (const dir of searchPath.split(path.delimiter).filter(Boolean)) {
@@ -69,11 +80,11 @@ export function findExecutable(name, env = process.env) {
   return null;
 }
 
-function neutralizePercent(text) {
+function neutralizePercent(text: string): string {
   return text.replace(/%/g, '%%cd:~,%');
 }
 
-function quoteBatchArgument(argument) {
+function quoteBatchArgument(argument: string): string {
   let quoted = '"';
   let backslashes = 0;
   for (const character of String(argument)) {
@@ -87,20 +98,22 @@ function quoteBatchArgument(argument) {
   return neutralizePercent(`${quoted}${'\\'.repeat(backslashes * 2)}"`);
 }
 
-export function batchCommandLine(file, args) {
+export function batchCommandLine(file: string, args: readonly string[]): string {
   if ([file, ...args].some((value) => LINE_BREAK.test(String(value)))) {
     throw new TypeError('a batch file cannot be given line breaks: cmd.exe would run them as separate commands');
   }
   return [`"${neutralizePercent(path.win32.normalize(file))}"`, ...args.map(quoteBatchArgument)].join(' ');
 }
 
-export function launchSpec(file, args) {
-  if (!IS_WINDOWS || !/\.(cmd|bat)$/i.test(file)) return { command: file, args, verbatim: false };
+export type LaunchSpec = { command: string; args: string[]; verbatim: boolean };
+
+export function launchSpec(file: string, args: readonly string[]): LaunchSpec {
+  if (!IS_WINDOWS || !/\.(cmd|bat)$/i.test(file)) return { command: file, args: [...args], verbatim: false };
   const shell = process.env.ComSpec ?? 'cmd.exe';
   return { command: shell, args: ['/d', '/e:on', '/v:off', '/s', '/c', `"${batchCommandLine(file, args)}"`], verbatim: true };
 }
 
-export function spawnDetached(file, args, { cwd, env = process.env, stdio = 'ignore' } = {}) {
+export function spawnDetached(file: string, args: readonly string[], { cwd, env = process.env, stdio = 'ignore' }: { cwd?: string; env?: Env; stdio?: StdioOptions } = {}): ChildProcess {
   const spec = launchSpec(file, args);
   const child = spawn(spec.command, spec.args, { cwd, env, stdio, detached: true, windowsHide: true, windowsVerbatimArguments: spec.verbatim });
   child.on('error', () => {});
@@ -108,22 +121,22 @@ export function spawnDetached(file, args, { cwd, env = process.env, stdio = 'ign
   return child;
 }
 
-function bootTime() {
+function bootTime(): number {
   return Date.now() - Math.round(os.uptime() * 1000);
 }
 
-export function pidAlive(pid, savedAt) {
+export function pidAlive(pid: number | undefined, savedAt?: number): boolean {
   if (!pid) return false;
   if (savedAt && savedAt < bootTime()) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error.code === 'EPERM';
+    return errorCode(error) === 'EPERM';
   }
 }
 
-export function killTree(pid) {
+export function killTree(pid: number | undefined): void {
   if (!pid) return;
   if (IS_WINDOWS) {
     run('taskkill', ['/pid', String(pid), '/T', '/F']);
@@ -139,12 +152,12 @@ export function killTree(pid) {
   }
 }
 
-export function sleepSync(ms) {
+export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-export function versionAtLeast(actual, minimum) {
-  const parse = (version) => String(version).split('.').map((part) => Number.parseInt(part, 10) || 0);
+export function versionAtLeast(actual: string | null | undefined, minimum: string): boolean {
+  const parse = (version: string | null | undefined) => String(version).split('.').map((part) => Number.parseInt(part, 10) || 0);
   const [a, b] = [parse(actual), parse(minimum)];
   for (let index = 0; index < Math.max(a.length, b.length); index++) {
     const difference = (a[index] ?? 0) - (b[index] ?? 0);

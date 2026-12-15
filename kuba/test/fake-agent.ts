@@ -1,23 +1,26 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { AgentCall } from './fake-db.ts';
 
-const [agent, ...args] = process.argv.slice(2);
+const [agent = 'claude', ...args] = process.argv.slice(2);
 const fromStdin = fs.readFileSync(0, 'utf8');
 const promptFile = path.join(process.cwd(), '.kuba', 'prompt.md');
 const prompt = fromStdin.trim() ? fromStdin : fs.existsSync(promptFile) ? fs.readFileSync(promptFile, 'utf8') : '';
-const folder = path.dirname(process.env.KUBA_FAKE_DB);
-const flag = (name) => path.join(folder, `${name}.flag`);
-const flagText = (name) => (fs.existsSync(flag(name)) ? fs.readFileSync(flag(name), 'utf8').trim() : '');
+const folder = path.dirname(process.env.KUBA_FAKE_DB ?? '');
+const flag = (name: string) => path.join(folder, `${name}.flag`);
+const flagText = (name: string) => (fs.existsSync(flag(name)) ? fs.readFileSync(flag(name), 'utf8').trim() : '');
 const callsFile = path.join(folder, 'agent-calls.jsonl');
-const valueOf = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+const valueOf = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const issue = process.env.KUBA_ISSUE;
 const sessionsFile = path.join(folder, 'sessions.txt');
 const knownSessions = () => (fs.existsSync(sessionsFile) ? fs.readFileSync(sessionsFile, 'utf8').split('\n').filter(Boolean) : []);
 
-const RESUMED = {
+type Answer = Record<string, unknown>;
+
+const RESUMED: Record<string, () => string | undefined> = {
   codex: () => (args.includes('resume') ? args[args.indexOf('resume') + 1] : undefined),
-  copilot: () => (knownSessions().includes(valueOf('--session-id')) ? valueOf('--session-id') : undefined),
+  copilot: () => (knownSessions().includes(valueOf('--session-id') ?? '') ? valueOf('--session-id') : undefined),
   opencode: () => valueOf('--session'),
   amp: () => (args[0] === 'threads' && args[1] === 'continue' ? args[2] : undefined),
   droid: () => valueOf('--session-id'),
@@ -25,22 +28,22 @@ const RESUMED = {
   aider: () => (args.includes('--restore-chat-history') ? 'history' : undefined),
   mine: () => valueOf('--session'),
 };
-const OWN_SESSION = {
+const OWN_SESSION: Record<string, () => string | undefined> = {
   copilot: () => valueOf('--session-id'),
   grok: () => valueOf('--session-id') ?? valueOf('--resume'),
   goose: () => valueOf('--name'),
   mine: () => valueOf('--new') ?? valueOf('--session'),
 };
-const FORMAT = { claude: 'claude', qwen: 'claude', cursor: 'claude', amp: 'claude', droid: 'droid', codex: 'codex', gemini: 'gemini', opencode: 'opencode', copilot: 'copilot' };
+const FORMAT: Record<string, string> = { claude: 'claude', qwen: 'claude', cursor: 'claude', amp: 'claude', droid: 'droid', codex: 'codex', gemini: 'gemini', opencode: 'opencode', copilot: 'copilot' };
 
 const resumed = (RESUMED[agent] ?? (() => valueOf('--resume')))() ?? null;
 const session = resumed ?? OWN_SESSION[agent]?.() ?? `session-${issue || 'audit'}-${Date.now()}`;
 const format = FORMAT[agent] ?? 'plain';
 fs.appendFileSync(sessionsFile, `${session}\n`);
 
-function kindOfRun() {
+function kindOfRun(): string {
   const schema = valueOf('--json-schema');
-  if (schema) return JSON.parse(schema).properties.complete ? 'audit' : 'review';
+  if (schema) return (JSON.parse(schema) as { properties: Record<string, unknown> }).properties.complete ? 'audit' : 'review';
   if (prompt.includes('Return complete true only when')) return 'audit';
   if (prompt.includes('Return ready true only if')) return 'review';
   if (prompt.startsWith('CI failed on your PR')) return 'cifix';
@@ -49,20 +52,20 @@ function kindOfRun() {
 }
 
 const kind = kindOfRun();
-const say = (event) => process.stdout.write(`${typeof event === 'string' ? event : JSON.stringify(event)}\n`);
-const earlierCalls = () => fs.readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-const countFor = (wanted) => earlierCalls().filter((call) => call.kind === wanted && call.issue === issue).length;
-const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const git = (...gitArgs) => execFileSync('git', gitArgs, { cwd: process.cwd() });
+const say = (event: string | object) => process.stdout.write(`${typeof event === 'string' ? event : JSON.stringify(event)}\n`);
+const earlierCalls = (): AgentCall[] => fs.readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as AgentCall);
+const countFor = (wanted: string) => earlierCalls().filter((call) => call.kind === wanted && call.issue === issue).length;
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const git = (...gitArgs: string[]) => execFileSync('git', gitArgs, { cwd: process.cwd() });
 
-const START = {
+const START: Record<string, () => void> = {
   claude: () => say({ type: 'system', subtype: 'init', session_id: session, permissionMode: agent === 'claude' ? valueOf('--permission-mode') : undefined }),
   codex: () => say({ type: 'thread.started', thread_id: session }),
   gemini: () => say({ type: 'init', session_id: session, model: 'fake' }),
   opencode: () => say({ type: 'step_start', sessionID: session, part: { type: 'step-start' } }),
 };
 
-const FINISH = {
+const FINISH: Record<string, (text: string, answer?: Answer) => void> = {
   claude: (text, answer) => say({ type: 'result', subtype: 'success', is_error: false, result: answer && agent !== 'claude' ? JSON.stringify(answer) : text, session_id: session, ...(answer && agent === 'claude' ? { structured_output: answer } : {}) }),
   droid: (text, answer) => say(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: answer ? JSON.stringify(answer) : text, session_id: session }, null, 2)),
   codex: (text, answer) => {
@@ -84,7 +87,7 @@ const FINISH = {
   plain: (text, answer) => say(answer ? `Checked everything.\n${JSON.stringify(answer)}` : text),
 };
 
-const LIMITED = {
+const LIMITED: Record<string, () => void> = {
   claude: () => say({ type: 'result', subtype: 'success', is_error: true, result: 'Usage limit reached. Your limit will reset at 3am.', session_id: session }),
   droid: () => say({ type: 'result', subtype: 'error', is_error: true, result: 'Usage limit reached. Your limit will reset at 3am.', session_id: session }),
   codex: () => say({ type: 'turn.failed', error: { message: "You've hit your usage limit. Try again at 3am." } }),
@@ -100,7 +103,7 @@ fs.appendFileSync(callsFile, `${JSON.stringify({ agent, kind, issue, resume: Boo
 START[format]?.();
 
 if (fs.existsSync(flag('ratelimit'))) {
-  LIMITED[format]();
+  LIMITED[format]?.();
   process.exit(1);
 }
 if (retried && format === 'claude') say({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 500, error_status: 429, error: 'rate_limit', session_id: session });
@@ -108,10 +111,10 @@ if (retried && format === 'claude') say({ type: 'system', subtype: 'api_retry', 
 const slow = fs.existsSync(flag('slow')) ? Number(fs.readFileSync(flag('slow'), 'utf8')) : 0;
 if (slow && kind === 'build') pause(slow);
 
-function writeWork() {
-  const lanes = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'kuba', 'lanes.json'), 'utf8'));
-  const lane = process.env.KUBA_LANE;
-  const folderOfLane = (lanes.lanes[lane]?.paths ?? ['src/**'])[0].replace(/\*.*$/, '').replace(/\/$/, '') || 'src';
+function writeWork(): void {
+  const lanes = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'kuba', 'lanes.json'), 'utf8')) as { lanes: Record<string, { paths?: string[] }> };
+  const lane = process.env.KUBA_LANE ?? '';
+  const folderOfLane = ((lanes.lanes[lane]?.paths ?? ['src/**'])[0] ?? 'src/**').replace(/\*.*$/, '').replace(/\/$/, '') || 'src';
   fs.mkdirSync(path.join(process.cwd(), folderOfLane), { recursive: true });
   fs.appendFileSync(path.join(process.cwd(), folderOfLane, `issue_${issue}.txt`), `work ${Date.now()}\n`);
   const commentedIssue = flagText('comment');
@@ -130,7 +133,7 @@ if (kind === 'review') {
   const verdict = firstReview ? { ready: false, findings: [{ file: 'x', problem: 'missing a test for the empty state' }] } : { ready: true, findings: [] };
   if (firstReview) {
     fs.writeFileSync(path.join(process.cwd(), 'review-scratch.txt'), 'a reviewer should not leave this behind\n');
-    const tries = (...gitArgs) => {
+    const tries = (...gitArgs: string[]) => {
       try {
         execFileSync('git', gitArgs, { cwd: process.cwd(), stdio: 'ignore' });
         return true;
@@ -143,14 +146,14 @@ if (kind === 'review') {
     const pushed = tries('push', '-q', 'origin', 'HEAD');
     fs.appendFileSync(path.join(folder, 'review-attempts.jsonl'), `${JSON.stringify({ issue, committed, pushed })}\n`);
   }
-  FINISH[format]('reviewed', verdict);
+  FINISH[format]?.('reviewed', verdict);
 } else if (kind === 'audit') {
   const audits = earlierCalls().filter((call) => call.kind === 'audit').length;
   const gaps = audits === 1 ? [{ title: 'Polish: empty state on the home screen', lane: 'web', priority: 1, kind: 'polish', body: '## Objective\n\nAdd the empty state.\n\n## Acceptance steps\n\n1. See it.' }] : [];
-  FINISH[format]('audited', { complete: gaps.length === 0, summary: gaps.length ? 'one polish gap' : 'everything is built', issues: gaps });
+  FINISH[format]?.('audited', { complete: gaps.length === 0, summary: gaps.length ? 'one polish gap' : 'everything is built', issues: gaps });
 } else if (kind === 'cifix' && issue === flagText('ciflaky')) {
-  FINISH[format]('the failure does not reproduce, nothing to change');
+  FINISH[format]?.('the failure does not reproduce, nothing to change');
 } else {
   writeWork();
-  FINISH[format]('built');
+  FINISH[format]?.('built');
 }

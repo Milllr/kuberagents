@@ -17,7 +17,7 @@ runHook((input) => {
   fs.writeFileSync(path.join(events, `${Date.now()}-${input.session_id ?? 'session'}.json`), JSON.stringify(record));
   if (!issue) return 0;
   resetBeat(workspace.main, issue);
-  if (LIMIT_ERRORS.has(input.error) && !process.env.KUBA_WORKER) {
+  if (LIMIT_ERRORS.has(input.error ?? '') && !process.env.KUBA_WORKER) {
     spawnDetached(process.execPath, [path.join(workspace.main, 'kuba', 'kuba.ts'), 'stall', '--issue', String(issue), '--reason', String(input.error)], { cwd: workspace.root });
   }
   return 0;

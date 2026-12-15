@@ -14,6 +14,116 @@ const AIDER_REVIEW_HISTORY = '.kuba/aider-review.md';
 const AIDER_INPUT = '.kuba/aider-input.txt';
 const TAIL_LINES = 25;
 
+export type Output = 'claude' | 'codex' | 'gemini' | 'opencode' | 'copilot' | 'plain';
+
+export type ParsedRun = {
+  events: number;
+  sessionId: string | null;
+  done: boolean;
+  ok: boolean;
+  final: string;
+  structured: unknown;
+  error: string | null;
+  code: string | null;
+  retry: string | null;
+  mode: string | null;
+};
+
+export type JsonSchema = {
+  type?: string | string[];
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  additionalProperties?: boolean;
+};
+
+export type RunSettings = {
+  cwd: string;
+  mode: string;
+  model?: string;
+  resume?: string | null;
+  session?: string | null;
+  readOnly?: boolean;
+  schema?: JsonSchema | null;
+  schemaFile?: string | null;
+};
+
+export type InteractiveSettings = { prompt: string; root: string; worktree: string; name: string };
+
+export type InteractiveLaunch = { cwd: string; args: string[]; env?: Record<string, string> };
+
+type Install = string | { win32: string; other: string };
+
+type AgentSpec = {
+  name: string;
+  bins: string[];
+  output: Output;
+  install: Install;
+  prompt: 'stdin' | 'file';
+  sessions: 'reported' | 'own' | 'none';
+  minimum?: string;
+  schema?: 'claude' | 'file';
+  checksMode?: boolean;
+  hooks?: boolean;
+  shell?: boolean;
+  custom?: boolean;
+  excludes?: string[];
+  env?: Record<string, string>;
+  limit?: RegExp | null;
+  account?: RegExp | null;
+  afterPlan?: string;
+  args(settings: RunSettings): string[];
+  interactive(settings: InteractiveSettings): InteractiveLaunch;
+};
+
+export type Agent = AgentSpec & { id: string; limit: RegExp; account: RegExp; parse: (text: string) => ParsedRun };
+
+export type CustomAgent = {
+  command: string;
+  name?: string;
+  output?: Output;
+  install?: string;
+  args?: string[];
+  model?: string[];
+  resume?: string[];
+  newSession?: string[];
+  review?: string[];
+  interactive?: string[];
+  limit?: string;
+  account?: string;
+};
+
+export type AgentConfig = { agents?: Record<string, CustomAgent>; builder?: { agent?: string; reviewAgent?: string } };
+
+export type Located = { file: string; prefix: string[]; fake: boolean };
+
+export type Outcome = 'success' | 'not-started' | 'interrupted' | 'error' | 'limited' | 'account' | 'wrong-mode';
+
+export type RunOutcome = { parsed: ParsedRun; sessionId: string | null; outcome: Outcome; detail: string };
+
+type ContentPart = string | { type?: string; text?: string };
+
+type ClaudeEvent = {
+  type?: string;
+  subtype?: string;
+  session_id?: string;
+  permissionMode?: string;
+  error?: string | { message?: string };
+  errors?: unknown;
+  message?: { content?: string | ContentPart[] };
+  is_error?: boolean;
+  result?: string;
+  structured_output?: unknown;
+};
+
+type CodexEvent = { type?: string; thread_id?: string; item?: { type?: string; text?: unknown }; message?: string; error?: { message?: string } };
+
+type GeminiEvent = { type?: string; session_id?: string; role?: string; delta?: boolean; content?: string | ContentPart[]; status?: string; error?: { message?: string } };
+
+type OpenCodeEvent = { type?: string; sessionID?: string; part?: { sessionID?: string; text?: unknown; reason?: string }; error?: { name?: string; message?: string; data?: { message?: string } } };
+
+type CopilotEvent = { type?: string; sessionId?: string; exitCode?: number; data?: { sessionId?: string; content?: unknown; message?: string; exitCode?: number } };
+
 const STREAM_LIMIT = /usage limit|limit reached|limit will reset|hit your limit|out of usage|rate limit|quota exceeded|exceeded your current quota|insufficient_quota|resource_exhausted/i;
 const STREAM_ACCOUNT = /not signed in|not logged in|authentication|invalid api key|\/login|oauth|account (is )?on hold|billing|credit balance|no auth type|set an auth method|could not be validated/i;
 const PLAIN_LIMIT = /usage limit reached|you've hit your (usage )?limit|out of usage|quota exceeded|exceeded your current quota|insufficient_quota|limit will reset/i;
@@ -22,42 +132,47 @@ const ACCOUNT_CODES = new Set(['authentication_failed', 'oauth_org_not_allowed',
 
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 
-function emptyRun() {
+function emptyRun(): ParsedRun {
   return { events: 0, sessionId: null, done: false, ok: false, final: '', structured: null, error: null, code: null, retry: null, mode: null };
 }
 
-function jsonLines(text) {
-  const events = [];
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function jsonLines<T>(text: string): T[] {
+  const events: T[] = [];
   for (const line of String(text ?? '').split('\n')) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('{')) continue;
     try {
-      events.push(JSON.parse(trimmed));
+      const event: unknown = JSON.parse(trimmed);
+      if (isRecord(event)) events.push(event as T);
     } catch {
       continue;
     }
   }
   if (events.length) return events;
-  return jsonObjects(String(text ?? '')).filter((value) => value && typeof value === 'object' && !Array.isArray(value) && 'type' in value);
+  return jsonObjects(String(text ?? '')).filter((value) => isRecord(value) && 'type' in value) as T[];
 }
 
-function textOf(content) {
+function textOf(content: string | ContentPart[] | undefined): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content.map((part) => (typeof part === 'string' ? part : (part?.type === 'text' || part?.text) ? (part.text ?? '') : '')).join('');
+  return content.map((part) => (typeof part === 'string' ? part : part?.type === 'text' || part?.text ? (part.text ?? '') : '')).join('');
 }
 
-function tail(text, lines = TAIL_LINES) {
+function tail(text: string, lines = TAIL_LINES): string {
   return String(text ?? '').replace(ANSI, '').trim().split('\n').slice(-lines).join('\n');
 }
 
-function parseClaudeStream(text) {
+function parseClaudeStream(text: string): ParsedRun {
   const parsed = emptyRun();
-  for (const event of jsonLines(text)) {
+  for (const event of jsonLines<ClaudeEvent>(text)) {
     parsed.events += 1;
     parsed.sessionId ??= event.session_id ?? null;
     if (event.type === 'system' && event.subtype === 'init') parsed.mode = event.permissionMode ?? parsed.mode;
-    if (event.type === 'system' && event.subtype === 'api_retry') parsed.retry = event.error ?? parsed.retry;
+    if (event.type === 'system' && event.subtype === 'api_retry' && typeof event.error === 'string') parsed.retry = event.error;
     if (event.type === 'assistant' || event.type === 'user') parsed.retry = null;
     if (event.type === 'assistant') {
       const said = textOf(event.message?.content);
@@ -77,9 +192,9 @@ function parseClaudeStream(text) {
   return parsed;
 }
 
-function parseCodex(text) {
+function parseCodex(text: string): ParsedRun {
   const parsed = emptyRun();
-  for (const event of jsonLines(text)) {
+  for (const event of jsonLines<CodexEvent>(text)) {
     parsed.events += 1;
     if (event.type === 'thread.started' || event.type === 'thread.resumed') parsed.sessionId = event.thread_id ?? parsed.sessionId;
     if (event.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string') parsed.final = event.item.text;
@@ -98,10 +213,10 @@ function parseCodex(text) {
   return parsed;
 }
 
-function parseGemini(text) {
+function parseGemini(text: string): ParsedRun {
   const parsed = emptyRun();
   let current = '';
-  for (const event of jsonLines(text)) {
+  for (const event of jsonLines<GeminiEvent>(text)) {
     parsed.events += 1;
     if (event.type === 'init') parsed.sessionId = event.session_id ?? parsed.sessionId;
     if (event.type === 'tool_use' || event.type === 'tool_result') current = '';
@@ -118,9 +233,9 @@ function parseGemini(text) {
   return parsed;
 }
 
-function parseOpenCode(text) {
+function parseOpenCode(text: string): ParsedRun {
   const parsed = emptyRun();
-  for (const event of jsonLines(text)) {
+  for (const event of jsonLines<OpenCodeEvent>(text)) {
     parsed.events += 1;
     parsed.sessionId = event.sessionID ?? event.part?.sessionID ?? parsed.sessionId;
     if (event.type === 'text' && typeof event.part?.text === 'string' && event.part.text.trim()) parsed.final = event.part.text;
@@ -137,16 +252,16 @@ function parseOpenCode(text) {
   return parsed;
 }
 
-function parseCopilot(text) {
+function parseCopilot(text: string): ParsedRun {
   const parsed = emptyRun();
-  for (const event of jsonLines(text)) {
+  for (const event of jsonLines<CopilotEvent>(text)) {
     parsed.events += 1;
     const data = event.data ?? {};
     parsed.sessionId = data.sessionId ?? event.sessionId ?? parsed.sessionId;
     if (event.type === 'assistant.message' && typeof data.content === 'string' && data.content.trim()) parsed.final = data.content;
     if (event.type === 'session.error') parsed.error = String(data.message ?? 'error');
     const exitCode = event.exitCode ?? data.exitCode;
-    if (event.type === 'result' && Number.isInteger(exitCode)) {
+    if (event.type === 'result' && typeof exitCode === 'number' && Number.isInteger(exitCode)) {
       parsed.done = true;
       parsed.ok = exitCode === 0;
       if (!parsed.ok) parsed.error ??= `exit code ${exitCode}`;
@@ -155,7 +270,7 @@ function parseCopilot(text) {
   return parsed;
 }
 
-function parsePlain(text) {
+function parsePlain(text: string): ParsedRun {
   const parsed = emptyRun();
   const clean = String(text ?? '').replace(ANSI, '');
   parsed.events = clean.trim() ? 1 : 0;
@@ -163,20 +278,20 @@ function parsePlain(text) {
   return parsed;
 }
 
-export const PARSERS = { claude: parseClaudeStream, codex: parseCodex, gemini: parseGemini, opencode: parseOpenCode, copilot: parseCopilot, plain: parsePlain };
+export const PARSERS: Record<Output, (text: string) => ParsedRun> = { claude: parseClaudeStream, codex: parseCodex, gemini: parseGemini, opencode: parseOpenCode, copilot: parseCopilot, plain: parsePlain };
 
-const modelArgs = (flag, model) => (model ? [flag, model] : []);
+const modelArgs = (flag: string, model: string | undefined): string[] => (model ? [flag, model] : []);
 
-function ampSettings(cwd) {
+function ampSettings(cwd: string): string {
   const own = process.env.AMP_SETTINGS_FILE || path.join(os.homedir(), '.config', 'amp', 'settings.json');
-  const merged = { ...readJSON(own, {}), 'amp.dangerouslyAllowAll': true, 'amp.git.commit.coauthor.enabled': false, 'amp.git.commit.ampThread.enabled': false };
+  const merged = { ...readJSON<Record<string, unknown>>(own, {}), 'amp.dangerouslyAllowAll': true, 'amp.git.commit.coauthor.enabled': false, 'amp.git.commit.ampThread.enabled': false };
   const file = path.join(cwd, AMP_SETTINGS_FILE);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(merged, null, 2));
   return AMP_SETTINGS_FILE;
 }
 
-const BUILT_IN = {
+const BUILT_IN: Record<string, AgentSpec> = {
   claude: {
     name: 'Claude Code',
     bins: ['claude'],
@@ -190,7 +305,7 @@ const BUILT_IN = {
     hooks: true,
     env: { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '1' },
     args({ model, resume, mode, readOnly, schema }) {
-      const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', mode, '--permission-prompts', 'none', ...modelArgs('--model', model)];
+      const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', mode, '--permission-prompts', 'none', ...modelArgs('--model', model)];
       if (resume) args.push('--resume', resume);
       if (schema) args.push('--json-schema', JSON.stringify(schema));
       if (readOnly) args.push('--disallowedTools', 'Edit,Write,NotebookEdit,Bash(git commit:*),Bash(git push:*)');
@@ -243,7 +358,7 @@ const BUILT_IN = {
     install: 'npm install -g @github/copilot',
     prompt: 'file',
     sessions: 'own',
-    args: ({ model, session }) => ['-p', READ_PROMPT_FILE, '--output-format', 'json', '--allow-all', '--no-ask-user', '--session-id', session, ...modelArgs('--model', model)],
+    args: ({ model, session }) => ['-p', READ_PROMPT_FILE, '--output-format', 'json', '--allow-all', '--no-ask-user', '--session-id', session ?? '', ...modelArgs('--model', model)],
     interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: ['--plan', '-i', prompt] }),
   },
   cursor: {
@@ -263,7 +378,7 @@ const BUILT_IN = {
     install: { win32: 'in PowerShell: irm https://x.ai/cli/install.ps1 | iex', other: 'curl -fsSL https://x.ai/cli/install.sh | bash' },
     prompt: 'file',
     sessions: 'own',
-    args: ({ model, session, resume }) => ['-p', READ_PROMPT_FILE, '--output-format', 'plain', '--always-approve', '--no-auto-update', ...modelArgs('-m', model), ...(resume ? ['--resume', session] : ['--session-id', session])],
+    args: ({ model, session, resume }) => ['-p', READ_PROMPT_FILE, '--output-format', 'plain', '--always-approve', '--no-auto-update', ...modelArgs('-m', model), resume ? '--resume' : '--session-id', session ?? ''],
     interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: [prompt] }),
   },
   opencode: {
@@ -304,7 +419,7 @@ const BUILT_IN = {
     prompt: 'stdin',
     sessions: 'own',
     env: { GOOSE_MODE: 'auto' },
-    args: ({ model, session, resume }) => ['run', '-i', '-', '--name', session, ...(resume ? ['--resume'] : []), ...modelArgs('--model', model)],
+    args: ({ model, session, resume }) => ['run', '-i', '-', '--name', session ?? '', ...(resume ? ['--resume'] : []), ...modelArgs('--model', model)],
     interactive: ({ worktree }) => ({ cwd: worktree, args: ['session'], env: { GOOSE_MODE: 'chat' } }),
     afterPlan: 'Goose starts in chat mode, so it only talks. When the plan looks right, switch it with /mode auto so it can build.',
   },
@@ -331,9 +446,17 @@ const BUILT_IN = {
 export const BUILT_IN_AGENTS = Object.keys(BUILT_IN);
 export const AGENT_OUTPUTS = Object.keys(PARSERS);
 
-const fill = (list, values) => (list ?? []).map((entry) => String(entry).replace(/\{(prompt|promptFile|model|session)\}/g, (_, key) => values[key] ?? ''));
+type Placeholders = { prompt?: string; promptFile?: string; model?: string; session?: string | null };
 
-function customAgent(id, spec) {
+function fill(list: readonly string[] | undefined, values: Placeholders): string[] {
+  return (list ?? []).map((entry) => String(entry).replace(/\{(prompt|promptFile|model|session)\}/g, (_, key: keyof Placeholders) => values[key] ?? ''));
+}
+
+function own<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function customAgent(id: string, spec: CustomAgent): AgentSpec {
   const placesPrompt = (spec.args ?? []).some((entry) => /\{prompt(File)?\}/.test(String(entry)));
   return {
     name: spec.name || id,
@@ -358,41 +481,44 @@ function customAgent(id, spec) {
   };
 }
 
-export function agentProblems(config) {
-  const problems = [];
-  const agents = config.agents ?? {};
-  if (typeof agents !== 'object' || Array.isArray(agents)) return ['kuba/config.json: "agents" must be an object of named agent commands'];
-  for (const [id, spec] of Object.entries(agents)) {
+export function agentProblems(config: AgentConfig): string[] {
+  const problems: string[] = [];
+  const agents: unknown = config.agents ?? {};
+  if (!isRecord(agents)) return ['kuba/config.json: "agents" must be an object of named agent commands'];
+  for (const [id, entry] of Object.entries(agents)) {
+    const spec = isRecord(entry) ? entry : null;
     const where = `kuba/config.json: agents.${id}`;
     if (!/^[a-z][a-z0-9-]*$/.test(id)) problems.push(`${where}: the name must be lowercase letters, digits and hyphens`);
     if (!spec || typeof spec.command !== 'string' || !spec.command.trim()) problems.push(`${where} needs a "command"`);
     for (const key of ['args', 'model', 'resume', 'newSession', 'review', 'interactive']) {
-      if (spec?.[key] !== undefined && !(Array.isArray(spec[key]) && spec[key].every((entry) => typeof entry === 'string'))) problems.push(`${where}.${key} must be a list of strings`);
+      const list = spec?.[key];
+      if (list !== undefined && !(Array.isArray(list) && list.every((item) => typeof item === 'string'))) problems.push(`${where}.${key} must be a list of strings`);
     }
-    if (spec?.output !== undefined && !AGENT_OUTPUTS.includes(spec.output)) problems.push(`${where}.output must be one of ${AGENT_OUTPUTS.join(', ')}`);
+    if (spec?.output !== undefined && !AGENT_OUTPUTS.includes(String(spec.output))) problems.push(`${where}.output must be one of ${AGENT_OUTPUTS.join(', ')}`);
     for (const key of ['limit', 'account']) {
-      if (spec?.[key] === undefined) continue;
+      const pattern = spec?.[key];
+      if (pattern === undefined) continue;
       try {
-        new RegExp(spec[key], 'i');
+        new RegExp(String(pattern), 'i');
       } catch {
         problems.push(`${where}.${key} is not a valid regular expression`);
       }
     }
   }
-  for (const key of ['agent', 'reviewAgent']) {
+  for (const key of ['agent', 'reviewAgent'] as const) {
     const id = config.builder?.[key];
-    if (id && !BUILT_IN[id] && !agents[id]) problems.push(`kuba/config.json: builder.${key} "${id}" is not a known agent. Built in: ${BUILT_IN_AGENTS.join(', ')}; or define it under "agents"`);
+    if (id && !own(BUILT_IN, id) && !own(agents, id)) problems.push(`kuba/config.json: builder.${key} "${id}" is not a known agent. Built in: ${BUILT_IN_AGENTS.join(', ')}; or define it under "agents"`);
   }
   return problems;
 }
 
-export function agentIds(config) {
+export function agentIds(config: AgentConfig): string[] {
   return [...new Set([...BUILT_IN_AGENTS, ...Object.keys(config?.agents ?? {})])];
 }
 
-export function resolveAgent(id, config) {
-  const custom = config?.agents?.[id];
-  const base = custom ? customAgent(id, custom) : BUILT_IN[id];
+export function resolveAgent(id: string, config: AgentConfig): Agent | null {
+  const custom = own(config?.agents, id);
+  const base = custom ? customAgent(id, custom) : own(BUILT_IN, id);
   if (!base) return null;
   return {
     id,
@@ -403,17 +529,17 @@ export function resolveAgent(id, config) {
   };
 }
 
-export function chooseAgent(root, config, explicit) {
+export function chooseAgent(root: string, config: AgentConfig, explicit?: string): string {
   const personal = run('git', ['config', '--get', 'kuba.agent'], { cwd: root });
-  return explicit || process.env.KUBA_AGENT || (personal.ok && personal.out.trim()) || config.builder.agent || 'claude';
+  return explicit || process.env.KUBA_AGENT || (personal.ok && personal.out.trim()) || config.builder?.agent || 'claude';
 }
 
-export function installHint(agent) {
+export function installHint(agent: Pick<Agent, 'install'>): string {
   if (typeof agent.install === 'string') return agent.install;
-  return agent.install[process.platform] ?? agent.install.other;
+  return process.platform === 'win32' ? agent.install.win32 : agent.install.other;
 }
 
-export function locateAgent(agent) {
+export function locateAgent(agent: Pick<Agent, 'id' | 'bins'>): Located | null {
   const fake = process.env.KUBA_FAKE_AGENT;
   if (fake) return { file: process.execPath, prefix: [fake, agent.id], fake: true };
   for (const bin of agent.bins) {
@@ -423,13 +549,13 @@ export function locateAgent(agent) {
   return null;
 }
 
-export function agentVersion(located) {
+export function agentVersion(located: Located): string | null {
   const spec = launchSpec(located.file, [...located.prefix, '--version']);
   const result = run(spec.command, spec.args, { timeout: 20_000, verbatim: spec.verbatim });
   return /(\d+\.\d+\.\d+)/.exec(`${result.out}\n${result.err}`)?.[1] ?? null;
 }
 
-export function agentProblemsOnThisMachine(agent) {
+export function agentProblemsOnThisMachine(agent: Agent): string[] {
   const located = locateAgent(agent);
   if (!located) return [`${agent.name} (${agent.bins[0]}) is not on PATH. Install it: ${installHint(agent)}`];
   if (located.fake || !agent.minimum) return [];
@@ -438,14 +564,13 @@ export function agentProblemsOnThisMachine(agent) {
   return [];
 }
 
-export function newSession(agent, key) {
+export function newSession(agent: Pick<Agent, 'sessions' | 'id'>, key: string): string | null {
   if (agent.sessions !== 'own') return null;
   return agent.id === 'goose' ? `kuba-${key}-${Date.now().toString(36)}` : randomUUID();
 }
 
-export function strictSchema(node, required = true) {
-  if (!node || typeof node !== 'object') return node;
-  const strict = { ...node };
+export function strictSchema(node: JsonSchema, required = true): JsonSchema {
+  const strict: JsonSchema = { ...node };
   if (node.properties) {
     const needed = new Set(node.required ?? []);
     strict.properties = Object.fromEntries(Object.entries(node.properties).map(([key, value]) => [key, strictSchema(value, needed.has(key))]));
@@ -457,7 +582,7 @@ export function strictSchema(node, required = true) {
   return strict;
 }
 
-export function keepOutOfGit(agent, gitDir) {
+export function keepOutOfGit(agent: Pick<Agent, 'excludes'>, gitDir: string | undefined): void {
   if (!agent.excludes?.length || !gitDir) return;
   const file = path.join(gitDir, 'info', 'exclude');
   const current = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
@@ -467,7 +592,7 @@ export function keepOutOfGit(agent, gitDir) {
   fs.appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
 }
 
-export function stageRun(agent, { cwd, prompt, schema, gitDir }) {
+export function stageRun(agent: Pick<Agent, 'schema' | 'prompt' | 'excludes'>, { cwd, prompt, schema, gitDir }: { cwd: string; prompt: string; schema: JsonSchema | null; gitDir?: string }): { input: string; schemaFile: string | null } {
   keepOutOfGit(agent, gitDir);
   const promptFile = path.join(cwd, PROMPT_FILE);
   fs.mkdirSync(path.dirname(promptFile), { recursive: true });
@@ -480,18 +605,18 @@ export function stageRun(agent, { cwd, prompt, schema, gitDir }) {
   return { input: agent.prompt === 'stdin' ? prompt : '', schemaFile };
 }
 
-export function needsVerdictInstructions(agent) {
+export function needsVerdictInstructions(agent: Pick<Agent, 'schema'>): boolean {
   return agent.schema !== 'claude' && agent.schema !== 'file';
 }
 
-export function runArgs(agent, located, options) {
+export function runArgs(agent: Pick<Agent, 'schema' | 'args'>, located: Pick<Located, 'prefix'>, options: RunSettings): string[] {
   const schema = agent.schema === 'claude' ? options.schema : null;
   return [...located.prefix, ...agent.args({ ...options, schema })];
 }
 
 const LAST_WORDS = 3;
 
-export function outcomeOf(agent, log, exit, expectedMode) {
+export function outcomeOf(agent: Pick<Agent, 'parse' | 'checksMode' | 'output' | 'account' | 'limit'>, log: string, exit: number | null | undefined, expectedMode: string): RunOutcome {
   const parsed = agent.parse(log);
   const base = { parsed, sessionId: parsed.sessionId };
   const finished = exit !== null && exit !== undefined;
@@ -506,21 +631,21 @@ export function outcomeOf(agent, log, exit, expectedMode) {
   return { ...base, ...classifyFailure(agent, parsed, tail(log, LAST_WORDS)) };
 }
 
-function classifyFailure(agent, parsed, text) {
+function classifyFailure(agent: Pick<Agent, 'account' | 'limit'>, parsed: Pick<ParsedRun, 'code' | 'retry'>, text: string): { outcome: Outcome; detail: string } {
   const detail = String(text).split('\n').find((line) => line.trim())?.slice(0, 160) || 'error';
-  if (ACCOUNT_CODES.has(parsed.code) || ACCOUNT_CODES.has(parsed.retry) || agent.account.test(text)) return { outcome: 'account', detail };
+  if (ACCOUNT_CODES.has(parsed.code ?? '') || ACCOUNT_CODES.has(parsed.retry ?? '') || agent.account.test(text)) return { outcome: 'account', detail };
   if (parsed.retry === 'rate_limit' || parsed.code === 'rate_limit' || agent.limit.test(text)) return { outcome: 'limited', detail };
   return { outcome: 'error', detail };
 }
 
-function fencedBlocks(text) {
-  const blocks = [];
+function fencedBlocks(text: string): string[] {
+  const blocks: string[] = [];
   const fence = /```(?:json)?\s*\n([\s\S]*?)```/g;
-  for (let match = fence.exec(text); match; match = fence.exec(text)) blocks.push(match[1]);
+  for (let match = fence.exec(text); match; match = fence.exec(text)) blocks.push(match[1] ?? '');
   return blocks;
 }
 
-function balancedEnd(text, start) {
+function balancedEnd(text: string, start: number): number {
   let depth = 0;
   let inString = false;
   for (let index = start; index < text.length; index++) {
@@ -539,8 +664,8 @@ function balancedEnd(text, start) {
   return -1;
 }
 
-function jsonObjects(text) {
-  const found = [];
+function jsonObjects(text: string): unknown[] {
+  const found: unknown[] = [];
   let scans = 0;
   for (let start = text.indexOf('{'); start !== -1 && scans < 5000; start = text.indexOf('{', start + 1)) {
     scans += 1;
@@ -556,8 +681,8 @@ function jsonObjects(text) {
   return found;
 }
 
-function fitsSchema(value, schema) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+function fitsSchema(value: unknown, schema: JsonSchema): boolean {
+  if (!isRecord(value)) return false;
   for (const key of schema.required ?? []) if (!(key in value)) return false;
   for (const [key, rule] of Object.entries(schema.properties ?? {})) {
     if (!(key in value)) continue;
@@ -570,19 +695,19 @@ function fitsSchema(value, schema) {
   return true;
 }
 
-function withoutNulls(value) {
+function withoutNulls(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutNulls);
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== null).map(([key, entry]) => [key, withoutNulls(entry)]));
 }
 
-export function verdictFrom(agent, parsed, schema) {
+export function verdictFrom<T>(agent: Pick<Agent, 'schema'>, parsed: { final: string; structured?: unknown }, schema: JsonSchema): T | null {
   if (agent.schema === 'claude') {
     const structured = withoutNulls(parsed.structured);
-    return structured && fitsSchema(structured, schema) ? structured : null;
+    return structured && fitsSchema(structured, schema) ? (structured as T) : null;
   }
   const final = String(parsed.final ?? '').replace(ANSI, '').slice(-200_000);
   const blocks = fencedBlocks(final);
   const candidates = (blocks.length ? blocks.flatMap((block) => jsonObjects(block)) : jsonObjects(final)).map(withoutNulls).filter((value) => fitsSchema(value, schema));
-  return candidates.length === 1 ? candidates[0] : null;
+  return candidates.length === 1 ? (candidates[0] as T) : null;
 }

@@ -1,3 +1,5 @@
+import type { Label, Login } from './github.ts';
+
 export const STATUS = Object.freeze({
   todo: 'status:todo',
   doing: 'status:doing',
@@ -6,7 +8,7 @@ export const STATUS = Object.freeze({
   stalled: 'status:stalled',
 });
 
-export const ACTIVE_STATUSES = [STATUS.doing, STATUS.review, STATUS.stalled];
+export const ACTIVE_STATUSES: readonly string[] = [STATUS.doing, STATUS.review, STATUS.stalled];
 
 export const MARKERS = Object.freeze({
   heartbeat: '<!-- kuba:heartbeat -->',
@@ -18,10 +20,10 @@ export const CONTROL = Object.freeze({
   label: 'kuba:control',
   paused: 'builder:paused',
   stop: 'builder:stop',
-  phases: ['spec', 'plan', 'build', 'done'],
+  phases: ['spec', 'plan', 'build', 'done'] as readonly string[],
 });
 
-export const LABELS = [
+export const LABELS: [name: string, color: string, description: string][] = [
   [STATUS.todo, 'ededed', 'Not started'],
   [STATUS.doing, 'fbca04', 'Claimed, in a worktree'],
   [STATUS.review, '0e8a16', 'PR open or in the merge queue'],
@@ -54,11 +56,54 @@ export const CONTROL_ISSUE_BODY = [
 
 const BLOCK = /<!--\s*kuba\s*\n([\s\S]*?)-->/;
 
-export function labelNames(labels = []) {
+export type TaskBlock = { feature: string; lane: string; priority: number; depends: number[]; paths: string[]; kind: string };
+
+export type TaskBlockInput = { feature?: string | number; lane?: string; priority?: number; depends?: number[]; paths?: string[]; kind?: string };
+
+export type IssueLike = { number: number; title: string; labels?: (string | Label)[]; assignees?: (string | Login)[]; body?: string; updatedAt?: string };
+
+export type TaskMeta = {
+  number: number;
+  title: string;
+  labels: string[];
+  lane: string;
+  priority: number;
+  depends: number[];
+  paths: string[];
+  feature: string;
+  kind: string;
+  human: boolean;
+  demo: boolean;
+  status: string;
+  builder: boolean;
+  control: boolean;
+  assignees: string[];
+  updatedAt: number;
+};
+
+export type PlannedTask = {
+  id: string;
+  title: string;
+  lane: string;
+  feature?: string | number;
+  priority?: number;
+  depends?: (string | number)[];
+  paths?: string[];
+  kind?: string;
+  demo?: boolean;
+  objective?: string;
+  acceptance?: string[];
+  tests?: string[];
+  screens?: string[];
+  outOfScope?: string;
+  notes?: string;
+};
+
+export function labelNames(labels: readonly (string | Label)[] = []): string[] {
   return labels.map((label) => (typeof label === 'string' ? label : label.name));
 }
 
-function writtenDepends(body) {
+function writtenDepends(body: string): number[] {
   const lines = body.replace(/<!--[\s\S]*?-->/g, '').split('\n');
   return lines.flatMap((line, index) => {
     const at = line.search(/depends on/i);
@@ -69,12 +114,12 @@ function writtenDepends(body) {
   });
 }
 
-export function parseTaskBlock(body = '') {
-  const fields = {};
-  const block = BLOCK.exec(body);
-  for (const line of block ? block[1].split('\n') : []) {
+export function parseTaskBlock(body = ''): TaskBlock {
+  const fields: Record<string, string> = {};
+  const block = BLOCK.exec(body)?.[1];
+  for (const line of block ? block.split('\n') : []) {
     const pair = /^\s*([a-zA-Z_]+)\s*:\s*(.*?)\s*$/.exec(line);
-    if (pair) fields[pair[1].toLowerCase()] = pair[2];
+    if (pair?.[1] && pair[2] !== undefined) fields[pair[1].toLowerCase()] = pair[2];
   }
   const depends = new Set([...((fields.depends ?? '').match(/\d+/g)?.map(Number) ?? []), ...writtenDepends(body)]);
   const priority = Number(fields.priority);
@@ -88,7 +133,7 @@ export function parseTaskBlock(body = '') {
   };
 }
 
-export function formatTaskBlock({ feature, lane, priority = 2, depends = [], paths = [], kind = 'build' }) {
+export function formatTaskBlock({ feature, lane, priority = 2, depends = [], paths = [], kind = 'build' }: TaskBlockInput): string {
   return [
     '<!-- kuba',
     feature && `feature: ${feature}`,
@@ -103,7 +148,7 @@ export function formatTaskBlock({ feature, lane, priority = 2, depends = [], pat
     .join('\n');
 }
 
-export function issueMeta(issue) {
+export function issueMeta(issue: IssueLike): TaskMeta {
   const labels = labelNames(issue.labels);
   const block = parseTaskBlock(issue.body ?? '');
   const laneLabel = labels.find((label) => label.startsWith('lane:'));
@@ -119,7 +164,7 @@ export function issueMeta(issue) {
     kind: block.kind,
     human: labels.includes('human') || block.kind === 'human',
     demo: labels.includes('demo'),
-    status: labels.find((label) => Object.values(STATUS).includes(label)) ?? STATUS.todo,
+    status: labels.find((label) => (Object.values(STATUS) as string[]).includes(label)) ?? STATUS.todo,
     builder: labels.includes('builder'),
     control: labels.includes(CONTROL.label),
     assignees: (issue.assignees ?? []).map((assignee) => (typeof assignee === 'string' ? assignee : assignee.login)),
@@ -127,11 +172,11 @@ export function issueMeta(issue) {
   };
 }
 
-function bulletList(items, fallback) {
+function bulletList(items: readonly string[] | undefined, fallback: string): string[] {
   return (items?.length ? items : [fallback]).map((item) => `* ${item}`);
 }
 
-export function plannedIssueBody(task, depends) {
+export function plannedIssueBody(task: PlannedTask, depends: number[]): string {
   return [
     formatTaskBlock({ feature: task.feature, lane: task.lane, priority: task.priority ?? 2, depends, paths: task.paths ?? [], kind: task.kind ?? 'build' }),
     '',

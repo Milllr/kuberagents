@@ -3,21 +3,27 @@ import path from 'node:path';
 import { readSettingsJSON } from './files.ts';
 
 const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin';
-const compiledGlobs = new Map();
+const compiledGlobs = new Map<string, RegExp>();
 
-export function loadLanes(root) {
-  const raw = readSettingsJSON(path.join(root, 'kuba', 'lanes.json'), {});
+export type Lane = { paths: string[]; description?: string };
+
+export type Lanes = { lanes: Record<string, Lane>; shared: string[]; integratorOnly: string[] };
+
+export type LaneDecision = { allow: boolean; reason: string };
+
+export function loadLanes(root: string): Lanes {
+  const raw = readSettingsJSON<Partial<Lanes>>(path.join(root, 'kuba', 'lanes.json'), {});
   return { lanes: raw.lanes ?? {}, shared: raw.shared ?? [], integratorOnly: raw.integratorOnly ?? [] };
 }
 
-export function laneNames(lanes) {
+export function laneNames(lanes: Lanes): string[] {
   return Object.keys(lanes.lanes);
 }
 
-function compileGlob(glob) {
+function compileGlob(glob: string): RegExp {
   let pattern = '';
   for (let index = 0; index < glob.length; index++) {
-    const character = glob[index];
+    const character = glob[index] ?? '';
     if (character === '*' && glob[index + 1] === '*') {
       const folderPrefix = glob[index + 2] === '/';
       pattern += folderPrefix ? '(?:.*/)?' : '.*';
@@ -33,16 +39,19 @@ function compileGlob(glob) {
   return new RegExp(`^${pattern}$`, CASE_INSENSITIVE ? 'i' : '');
 }
 
-export function globToRegExp(glob) {
-  if (!compiledGlobs.has(glob)) compiledGlobs.set(glob, compileGlob(glob));
-  return compiledGlobs.get(glob);
+export function globToRegExp(glob: string): RegExp {
+  const known = compiledGlobs.get(glob);
+  if (known) return known;
+  const compiled = compileGlob(glob);
+  compiledGlobs.set(glob, compiled);
+  return compiled;
 }
 
-export function matchesAny(file, globs = []) {
+export function matchesAny(file: string, globs: readonly string[] = []): boolean {
   return globs.some((glob) => globToRegExp(glob).test(file));
 }
 
-function physicalPath(target) {
+function physicalPath(target: string): string {
   try {
     return fs.realpathSync.native(target);
   } catch {
@@ -51,20 +60,20 @@ function physicalPath(target) {
   }
 }
 
-export function toRepoPath(root, file) {
+export function toRepoPath(root: string, file: string): string {
   return path.relative(physicalPath(root), physicalPath(path.resolve(root, file))).split(path.sep).join('/');
 }
 
-export function isInsideRepo(repoPath) {
+export function isInsideRepo(repoPath: string): boolean {
   return repoPath !== '' && repoPath !== '..' && !repoPath.startsWith('../') && !path.isAbsolute(repoPath);
 }
 
-export function laneFromBranch(branch, lanes) {
-  const prefix = (branch ?? '').split('/')[0];
+export function laneFromBranch(branch: string | null | undefined, lanes: Lanes): string | null {
+  const prefix = (branch ?? '').split('/')[0] ?? '';
   return branch?.includes('/') && lanes.lanes[prefix] ? prefix : null;
 }
 
-export function laneDecision(lanes, { lane, file, branch, onDefaultBranch }) {
+export function laneDecision(lanes: Lanes, { lane, file, branch, onDefaultBranch }: { lane: string | null; file: string; branch: string; onDefaultBranch: boolean }): LaneDecision {
   if (lane === 'integrator') return { allow: true, reason: 'integrator lane' };
   if (onDefaultBranch) {
     return {

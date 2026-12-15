@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import { launchSpec } from '../core/proc.ts';
 
 const BEAT_MS = 15_000;
-const [aliveFile, logFile, request] = process.argv.slice(2);
-const { file, args } = JSON.parse(request);
+const [aliveFile = '', logFile = '', request = '{}'] = process.argv.slice(2);
+const { file, args } = JSON.parse(request) as { file: string; args: string[] };
 
 const beat = () => {
   try {
@@ -17,7 +17,7 @@ const beat = () => {
 beat();
 const timer = setInterval(beat, BEAT_MS);
 
-const finish = (code) => {
+const finish = (code: number | null) => {
   clearInterval(timer);
   try {
     fs.rmSync(aliveFile, { force: true, recursive: true, maxRetries: 5, retryDelay: 200 });
@@ -26,7 +26,7 @@ const finish = (code) => {
   }
 };
 
-const recordExit = (record) => {
+const recordExit = (record: { code: number | null; signal: NodeJS.Signals | null; error?: string; }) => {
   try {
     fs.writeFileSync(`${logFile}.exit`, JSON.stringify(record));
   } catch {

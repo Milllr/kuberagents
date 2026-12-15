@@ -2,28 +2,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentProblemsOnThisMachine, chooseAgent, installHint, locateAgent, needsVerdictInstructions, newSession, resolveAgent, runArgs, stageRun, verdictFrom } from '../core/agents.ts';
-import { configProblems, loadConfig } from '../core/config.ts';
-import { EXIT, KubaError } from '../core/errors.ts';
+import { agentProblemsOnThisMachine, chooseAgent, installHint, locateAgent, needsVerdictInstructions, newSession, resolveAgent, runArgs, stageRun, verdictFrom, type Agent, type JsonSchema, type RunOutcome } from '../core/agents.ts';
+import { configProblems, loadConfig, type BuilderSettings, type Config } from '../core/config.ts';
+import { EXIT, KubaError, errorCode, errorMessage, fail } from '../core/errors.ts';
 import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/files.ts';
 import { baseRef, checkpoint, commitAll, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout, restoreSnapshot, snapshot } from '../core/git.ts';
-import { GitHub } from '../core/github.ts';
+import { GitHub, type ControlIssue } from '../core/github.ts';
 import { installGuards } from '../core/guards.ts';
 import { claimBeat, sendBeat } from '../core/heartbeat.ts';
 import { laneNames, loadLanes } from '../core/lanes.ts';
 import { pidAlive, run } from '../core/proc.ts';
 import { humanWork, remainingWork, startable, takeovers } from '../core/schedule.ts';
-import { ACTIVE_STATUSES, CONTROL, MARKERS, STATUS, formatTaskBlock, issueMeta } from '../core/tasks.ts';
-
-const KIT_COMMENT = new RegExp(`^(${Object.values(MARKERS).map((marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`);
+import { ACTIVE_STATUSES, CONTROL, MARKERS, STATUS, formatTaskBlock, issueMeta, type TaskMeta } from '../core/tasks.ts';
 import { openTaskWorktree, removeTaskWorktree, worktreesOf } from '../core/worktree.ts';
 import { keepAwake } from './awake.ts';
 import * as prompts from './prompts.ts';
-import { AUDIT_SCHEMA, REVIEW_SCHEMA } from './schemas.ts';
+import { AUDIT_SCHEMA, REVIEW_SCHEMA, type AuditReport, type ReviewVerdict } from './schemas.ts';
+import type { BuilderState, IssueTask, Stage, Task } from './state.ts';
 import { HALTING_OUTCOMES, startWorker, stopWorker, summarizeRun, workerAlive } from './worker.ts';
 
+const KIT_COMMENT = new RegExp(`^(${Object.values(MARKERS).map((marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`);
+
 const KUBA_ENTRY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'kuba.ts');
-const WORK_STAGES = new Set(['build', 'fix', 'conflict', 'cifix']);
+const WORK_STAGES: ReadonlySet<Stage> = new Set(['build', 'fix', 'conflict', 'cifix']);
 const FAILED_CHECKS = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
 const PASSED_CHECKS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const BACKOFF_MINUTES = [1, 3, 8, 15, 30];
@@ -32,52 +33,84 @@ const SHEPHERD_INTERVAL_MS = 60_000;
 const BRANCH_UPDATE_INTERVAL_MS = 180_000;
 const TAKEN_BACK_GRACE_MS = 180_000;
 const OTHER_BUILDER_FRESH_MS = 10 * 60_000;
-const EMPTY_STATE = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0, auditFailures: 0, auditRetryAt: 0 };
+const EMPTY_STATE: BuilderState = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0, auditFailures: 0, auditRetryAt: 0 };
 const RETRIES_BEFORE_PEOPLE = 2;
+
+function backoffMinutes(attempt: number): number {
+  return BACKOFF_MINUTES[Math.min(Math.max(attempt, 1), BACKOFF_MINUTES.length) - 1] ?? 30;
+}
 
 const READ_ONLY_ENV = { KUBA_READ_ONLY: '1', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'remote.origin.pushurl', GIT_CONFIG_VALUE_0: 'reviews-and-audits-do-not-push' };
 
-const HALT_REASONS = {
+type HaltOutcome = 'missing' | 'limited' | 'account' | 'wrong-mode';
+
+type Halt = { task: Task | null; agent: Agent; outcome: HaltOutcome; detail: string };
+
+type AuditResult = 'halt' | 'retry' | 'complete' | 'filed' | 'continue';
+
+type CycleResult = 'idle' | 'working' | 'paused' | 'stopped' | 'complete' | 'error';
+
+type LaunchOptions = { resume?: boolean; schema?: JsonSchema | null; readOnly?: boolean };
+
+export type BuilderOptions = { once?: boolean; force?: boolean; agent?: string; reviewAgent?: string };
+
+const HALT_REASONS: Record<HaltOutcome, (agent: Agent, detail: string, mode: string) => string> = {
   missing: (agent) => `${agent.name} is not installed on the laptop that runs the builder`,
   limited: (agent) => `${agent.name} reported a usage limit`,
   account: (agent, detail) => `${agent.name} could not use this account (${detail})`,
-  'wrong-mode': (agent, detail, mode) => `workers started in ${detail} permission mode instead of ${mode}, so their edits would be refused`,
+  'wrong-mode': (_agent, detail, mode) => `workers started in ${detail} permission mode instead of ${mode}, so their edits would be refused`,
 };
 
-const HALT_ADVICE = {
+const HALT_ADVICE: Record<HaltOutcome, (agent: Agent) => string> = {
   missing: (agent) => `Install it (${installHint(agent)}) or change builder.agent in kuba/config.json, then run node kuba resume.`,
   limited: () => 'Use a limit reset or wait for it, then run node kuba resume.',
   account: (agent) => `Sign in to ${agent.name} on this machine again (run ${agent.bins[0]}), then run node kuba resume.`,
   'wrong-mode': () => 'Auto mode needs a plan and model that support it. Turn it on, or set builder.permissionMode in kuba/config.json, then run node kuba resume.',
 };
 
-export function log(...parts) {
+function isHaltOutcome(outcome: string): outcome is HaltOutcome {
+  return HALTING_OUTCOMES.has(outcome);
+}
+
+export function log(...parts: unknown[]): void {
   console.log(`[${new Date().toLocaleTimeString()}]`, ...parts);
 }
 
 export class Builder {
-  constructor(cwd, { once = false, force = false, agent = '', reviewAgent = '' } = {}) {
-    this.root = mainCheckout(cwd);
-    if (!this.root) throw new KubaError('run node kuba build inside the repo');
+  readonly root: string;
+  readonly options: Required<BuilderOptions>;
+  readonly github: GitHub;
+  readonly dir: string;
+  readonly stateFile: string;
+  readonly gitDir: string;
+  state: BuilderState;
+  config!: Config;
+  workerId!: string;
+  reviewerId!: string;
+  worker!: Agent | null;
+  reviewer!: Agent | null;
+  halt: Halt | null = null;
+  lastBoard = 0;
+  lastShepherd = 0;
+  readonly branchUpdates = new Map<number, number>();
+
+  constructor(cwd: string, { once = false, force = false, agent = '', reviewAgent = '' }: BuilderOptions = {}) {
+    this.root = mainCheckout(cwd) ?? fail('run node kuba build inside the repo');
     this.options = { once, force, agent, reviewAgent };
     this.github = new GitHub({ cwd: this.root });
     this.dir = path.join(this.root, '.kuba', 'builder');
     fs.mkdirSync(path.join(this.dir, 'logs'), { recursive: true });
     this.stateFile = path.join(this.dir, 'state.json');
-    this.state = { ...EMPTY_STATE, ...readJSON(this.stateFile, {}) };
+    this.state = { ...EMPTY_STATE, ...readJSON<Partial<BuilderState>>(this.stateFile, {}) };
     this.gitDir = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: this.root }).out || path.join(this.root, '.git');
     this.loadSettings();
-    this.halt = null;
-    this.lastBoard = 0;
-    this.lastShepherd = 0;
-    this.branchUpdates = new Map();
   }
 
-  get settings() {
+  get settings(): BuilderSettings {
     return this.config.builder;
   }
 
-  loadSettings() {
+  loadSettings(): void {
     this.config = loadConfig(this.root);
     this.workerId = chooseAgent(this.root, this.config, this.options.agent);
     this.reviewerId = this.options.reviewAgent || this.settings.reviewAgent || this.workerId;
@@ -85,32 +118,38 @@ export class Builder {
     this.reviewer = resolveAgent(this.reviewerId, this.config);
   }
 
-  agentFor(task) {
-    return resolveAgent(task.runAgent ?? 'claude', this.config) ?? this.worker;
+  get team(): { worker: Agent; reviewer: Agent } {
+    if (!this.worker || !this.reviewer) throw new KubaError(`kuba/config.json names an agent this machine does not know (${!this.worker ? this.workerId : this.reviewerId})`);
+    return { worker: this.worker, reviewer: this.reviewer };
   }
 
-  agentNames() {
-    return this.reviewer.id === this.worker.id ? this.worker.name : `${this.worker.name}, reviews by ${this.reviewer.name}`;
+  agentFor(task: Task): Agent {
+    return resolveAgent(task.runAgent ?? 'claude', this.config) ?? this.team.worker;
   }
 
-  save() {
+  agentNames(): string {
+    const { worker, reviewer } = this.team;
+    return reviewer.id === worker.id ? worker.name : `${worker.name}, reviews by ${reviewer.name}`;
+  }
+
+  save(): void {
     writeJSONAtomic(this.stateFile, this.state);
   }
 
-  base() {
+  base(): string {
     return defaultBranch(this.root);
   }
 
-  agentBody(name) {
+  agentBody(name: string): string {
     return readText(path.join(this.root, '.claude', 'agents', `${name}.md`)).replace(/^---[\s\S]*?---\s*/, '');
   }
 
-  preflight() {
+  preflight(): string[] {
     const problems = configProblems(this.config, loadLanes(this.root));
-    for (const [id, agent] of [[this.workerId, this.worker], [this.reviewerId, this.reviewer]]) {
+    for (const [id, agent] of [[this.workerId, this.worker], [this.reviewerId, this.reviewer]] as const) {
       if (!agent) problems.push(`"${id}" is not a known agent. Built in: run node kuba agents to list them, or define it under "agents" in kuba/config.json.`);
     }
-    const agents = new Map([this.worker, this.reviewer].filter(Boolean).map((agent) => [agent.id, agent]));
+    const agents = new Map([this.worker, this.reviewer].filter((agent): agent is Agent => agent !== null).map((agent) => [agent.id, agent]));
     for (const agent of agents.values()) problems.push(...agentProblemsOnThisMachine(agent));
     const guards = installGuards(this.root);
     if (guards.note) log(guards.note);
@@ -123,42 +162,42 @@ export class Builder {
     return problems;
   }
 
-  lock() {
+  lock(): () => void {
     const file = path.join(this.dir, 'lock.json');
     const claim = JSON.stringify({ pid: process.pid, at: Date.now(), host: os.hostname() });
     try {
       fs.writeFileSync(file, claim, { flag: 'wx' });
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const holder = readJSON(file, null);
+      if (errorCode(error) !== 'EEXIST') throw error;
+      const holder = readJSON<{ pid: number; at: number } | null>(file, null);
       if (holder && holder.pid !== process.pid && pidAlive(holder.pid, holder.at)) {
         throw new KubaError(`the builder looks like it is already running on this machine (pid ${holder.pid}). If it is not, delete ${path.relative(this.root, file)} and run node kuba build again.`);
       }
       writeJSONAtomic(file, JSON.parse(claim));
     }
     return () => {
-      if (readJSON(file, null)?.pid === process.pid) removeQuietly(file);
+      if (readJSON<{ pid?: number } | null>(file, null)?.pid === process.pid) removeQuietly(file);
     };
   }
 
-  otherBuilder(control) {
+  otherBuilder(control: ControlIssue): { host: string; at: number } | null {
     const board = this.github.statusBoard(control.number);
     if (!board || board.host === os.hostname()) return null;
     return Date.now() - board.at < OTHER_BUILDER_FRESH_MS ? board : null;
   }
 
-  resumable(task) {
-    return Boolean(task.sessionId) && (task.agent ?? 'claude') === this.worker.id;
+  resumable(task: Task): boolean {
+    return Boolean(task.sessionId) && (task.agent ?? 'claude') === this.team.worker.id;
   }
 
-  launch(task, prompt, { resume = false, schema = null, readOnly = false } = {}) {
+  launch(task: Task, prompt: string, { resume = false, schema = null, readOnly = false }: LaunchOptions = {}): void {
     const settings = this.settings;
-    const agent = readOnly ? this.reviewer : this.worker;
+    const agent = readOnly ? this.team.reviewer : this.team.worker;
     const located = locateAgent(agent) ?? (() => {
       throw new KubaError(`${agent.name} is no longer on PATH`);
     })();
     const model = readOnly ? settings.reviewModel || settings.model : settings.model;
-    const resuming = !readOnly && resume && this.resumable(task) ? task.sessionId : null;
+    const resuming = !readOnly && resume && this.resumable(task) ? (task.sessionId ?? null) : null;
     const session = resuming ?? newSession(agent, task.key);
     if (!readOnly && session && agent.sessions === 'own') Object.assign(task, { sessionId: session, agent: agent.id });
     if (!readOnly && !resuming && agent.sessions !== 'own') Object.assign(task, { sessionId: null, agent: agent.id });
@@ -166,10 +205,10 @@ export class Builder {
       commitAll(task.worktree, `chore(${task.lane}): work so far (#${task.issue})`);
       task.snapshot = snapshot(task.worktree);
     }
-    const withIssue = agent.shell === false && task.issue && ['build', 'review'].includes(task.stage) ? `${prompt}\n\n${this.issueText(task)}` : prompt;
+    const withIssue = agent.shell === false && task.issue && (task.stage === 'build' || task.stage === 'review') ? `${prompt}\n\n${this.issueText(task.issue, task.title)}` : prompt;
     const full = schema && needsVerdictInstructions(agent) ? `${withIssue}\n\n${prompts.answerWith(schema)}` : withIssue;
     const { input, schemaFile } = stageRun(agent, { cwd: task.worktree, prompt: full, schema, gitDir: this.gitDir });
-    const args = runArgs(agent, located, { model, resume: resuming, session, mode: settings.permissionMode, readOnly, schema, schemaFile, gitDir: this.gitDir, cwd: task.worktree });
+    const args = runArgs(agent, located, { model, resume: resuming, session, mode: settings.permissionMode, readOnly, schema, schemaFile, cwd: task.worktree });
     const logFile = path.join(this.dir, 'logs', `${task.key}-${task.stage}-${Date.now()}.log`);
     const env = {
       ...process.env,
@@ -186,31 +225,31 @@ export class Builder {
     log(task.issue ? `${task.key}: ${task.stage}${resumed} started with ${agent.name}` : `${task.stage} started with ${agent.name}`);
   }
 
-  issueText(task) {
-    const issue = this.github.issue(task.issue) ?? { number: task.issue, title: task.title, body: '' };
-    const comments = (this.github.comments(task.issue) ?? []).filter((comment) => !KIT_COMMENT.test(comment.body ?? ''));
+  issueText(number: number, title: string | undefined): string {
+    const issue = this.github.issue(number) ?? { number, title, body: '' };
+    const comments = (this.github.comments(number) ?? []).filter((comment) => !KIT_COMMENT.test(comment.body ?? ''));
     return prompts.issueText(issue, comments);
   }
 
-  launchReview(task) {
+  launchReview(task: IssueTask): void {
     const reviewer = this.agentBody('reviewer');
     this.launch(task, prompts.reviewPrompt(task, { reviewer, base: this.base() }), { schema: REVIEW_SCHEMA, readOnly: true });
   }
 
-  undoReviewEdits(task) {
+  undoReviewEdits(task: Task): void {
     if (!task.snapshot) return;
     const undone = restoreSnapshot(task.worktree, task.snapshot);
     task.snapshot = null;
     if (undone.restored) log(`${task.key}: the review changed the branch, so its changes were undone`);
   }
 
-  beat(task) {
-    if (this.agentFor(task).hooks || !task.issue || !WORK_STAGES.has(task.stage)) return;
+  beat(task: IssueTask): void {
+    if (this.agentFor(task).hooks || !WORK_STAGES.has(task.stage)) return;
     const due = claimBeat(this.root, task.issue, this.settings.checkpointMinutes);
     if (due) sendBeat({ main: this.root, cwd: task.worktree, issue: task.issue, checkpoint: due.checkpoint, env: { ...process.env, KUBA_WORKER: 'builder' } });
   }
 
-  runStage(task) {
+  runStage(task: IssueTask): void {
     if (task.stage === 'ship') return this.ship(task);
     if (task.stage === 'merging') return this.watchPullRequest(task);
     if (task.stage === 'review') return this.launchReview(task);
@@ -218,17 +257,17 @@ export class Builder {
     return this.launch(task, prompt, { resume: this.resumable(task) });
   }
 
-  retryLater(task, why) {
+  retryLater(task: IssueTask, why: string): void {
     task.attempt = (task.attempt ?? 0) + 1;
     task.pid = null;
     if (task.attempt > this.settings.maxAttempts) return this.block(task, `${why}, after ${task.attempt - 1} attempts`);
-    const minutes = BACKOFF_MINUTES[Math.min(task.attempt - 1, BACKOFF_MINUTES.length - 1)];
+    const minutes = backoffMinutes(task.attempt);
     task.retryAt = Date.now() + minutes * 60e3;
     this.save();
     log(`${task.key}: ${why}; retrying in ${minutes} min`);
   }
 
-  block(task, why) {
+  block(task: IssueTask, why: string): void {
     this.github.editIssue(task.issue, { add: [STATUS.blocked], remove: [STATUS.doing, STATUS.review] });
     this.github.comment(task.issue, `The builder parked this issue: ${why}. The next audit looks at it again.`);
     checkpoint(task.worktree, task.issue);
@@ -237,17 +276,17 @@ export class Builder {
     log(`${task.key}: blocked (${why.split('\n')[0]})`);
   }
 
-  keepSession(task, agent, result) {
+  keepSession(task: Task, agent: Agent, result: RunOutcome): void {
     if (result.sessionId && WORK_STAGES.has(task.stage) && agent.sessions === 'reported') Object.assign(task, { sessionId: result.sessionId, agent: agent.id });
   }
 
-  finishRun(task) {
+  finishRun(task: IssueTask): void {
     const agent = this.agentFor(task);
     const result = summarizeRun(task.logFile, agent, this.settings.permissionMode);
     task.pid = null;
     if (task.stage === 'review') this.undoReviewEdits(task);
     this.keepSession(task, agent, result);
-    if (HALTING_OUTCOMES.has(result.outcome)) {
+    if (isHaltOutcome(result.outcome)) {
       task.relaunch = true;
       this.halt = { task, agent, outcome: result.outcome, detail: result.detail };
       return this.save();
@@ -264,7 +303,7 @@ export class Builder {
     return this.advance(task, result);
   }
 
-  advance(task, result) {
+  advance(task: IssueTask, result: RunOutcome): void {
     const blockedNote = path.join(task.worktree, '.kuba', 'blocked.md');
     if (WORK_STAGES.has(task.stage) && fs.existsSync(blockedNote)) {
       const why = readText(blockedNote).slice(0, 1500);
@@ -272,12 +311,12 @@ export class Builder {
       return this.block(task, `the worker could not finish:\n\n${why}`);
     }
     if (task.stage === 'cifix' && this.head(task) === task.ciHead && !hasChanges(task.worktree)) {
-      const rerun = this.github.rerunFailed(task.branch, task.ciSha);
+      const rerun = this.github.rerunFailed(task.branch ?? '', task.ciSha);
       log(`${task.key}: the CI fix changed nothing, so the failed checks run again${rerun.ok ? '' : ` (rerun failed: ${rerun.err.split('\n')[0]})`}`);
       task.stage = 'merging';
       return this.save();
     }
-    if (task.stage === 'review') return this.handleVerdict(task, verdictFrom(this.agentFor(task), result.parsed, REVIEW_SCHEMA));
+    if (task.stage === 'review') return this.handleVerdict(task, verdictFrom<ReviewVerdict>(this.agentFor(task), result.parsed, REVIEW_SCHEMA));
     if (task.stage === 'conflict' || task.stage === 'cifix') {
       task.stage = 'ship';
       return this.ship(task);
@@ -286,27 +325,28 @@ export class Builder {
     return this.launchReview(task);
   }
 
-  handleVerdict(task, verdict) {
+  handleVerdict(task: IssueTask, verdict: ReviewVerdict | null): void {
     if (!verdict || typeof verdict.ready !== 'boolean') return this.retryLater(task, 'the review returned no verdict');
     const findings = verdict.findings ?? [];
     if (verdict.ready || findings.length === 0) {
       task.stage = 'ship';
       return this.ship(task);
     }
-    if (task.reviewRound >= this.settings.maxReviewRounds) {
+    const round = task.reviewRound ?? 0;
+    if (round >= this.settings.maxReviewRounds) {
       const notes = findings.map((finding) => `* ${finding.problem}`).join('\n');
-      this.github.comment(task.issue, `Shipping after ${task.reviewRound} review rounds. Remaining reviewer notes:\n\n${notes}`);
+      this.github.comment(task.issue, `Shipping after ${round} review rounds. Remaining reviewer notes:\n\n${notes}`);
       task.stage = 'ship';
       return this.ship(task);
     }
-    task.reviewRound += 1;
+    task.reviewRound = round + 1;
     task.stage = 'fix';
     return this.launch(task, prompts.fixPrompt(findings), { resume: true });
   }
 
-  ship(task) {
+  ship(task: IssueTask): void {
     const shipped = run(process.execPath, [KUBA_ENTRY, 'ship', '--issue', String(task.issue)], { cwd: task.worktree, timeout: 1_800_000 });
-    const tail = (count) => shipped.out.split('\n').slice(-count).join('\n');
+    const tail = (count: number) => shipped.out.split('\n').slice(-count).join('\n');
     if (shipped.code === EXIT.ok) {
       task.stage = 'merging';
       task.pr = Number(/\/pull\/(\d+)/.exec(shipped.out)?.[1]) || task.pr;
@@ -330,14 +370,14 @@ export class Builder {
     return this.retryLater(task, `ship failed: ${tail(5).replace(/\s+/g, ' ').trim() || `exit ${shipped.code}`}`);
   }
 
-  head(task) {
+  head(task: Task): string {
     return git(['rev-parse', 'HEAD'], { cwd: task.worktree }).out;
   }
 
-  mergeRound(task, stage, prompt) {
-    if (stage === 'conflict' && this.worker.shell === false) {
+  mergeRound(task: IssueTask, stage: Stage, prompt: string): void {
+    if (stage === 'conflict' && this.team.worker.shell === false) {
       this.github.editIssue(task.issue, { add: ['human'] });
-      return this.block(task, `its branch conflicts with ${this.base()}, and ${this.worker.name} cannot run git to rebase it, so a person resolves it with node kuba new ${task.issue}`);
+      return this.block(task, `its branch conflicts with ${this.base()}, and ${this.team.worker.name} cannot run git to rebase it, so a person resolves it with node kuba new ${task.issue}`);
     }
     task.mergeRounds = (task.mergeRounds ?? 0) + 1;
     if (task.mergeRounds > this.settings.maxAttempts) return this.block(task, `its PR still could not merge after ${task.mergeRounds - 1} rounds of fixes`);
@@ -345,8 +385,8 @@ export class Builder {
     return this.launch(task, prompt, { resume: true });
   }
 
-  watchPullRequest(task) {
-    const pulls = this.github.pullRequestsFor(task.branch);
+  watchPullRequest(task: IssueTask): void {
+    const pulls = this.github.pullRequestsFor(task.branch ?? '');
     if (pulls === null) return;
     const pull = pulls[0];
     if (!pull) {
@@ -362,12 +402,12 @@ export class Builder {
     }
     if (pull.state === 'CLOSED') return this.block(task, 'its PR was closed without merging');
     const checks = (pull.statusCheckRollup ?? []).map((check) => check.conclusion || check.state);
-    if (checks.some((state) => FAILED_CHECKS.has(state))) {
+    if (checks.some((state) => FAILED_CHECKS.has(state ?? ''))) {
       Object.assign(task, { ciHead: this.head(task), ciSha: pull.headRefOid });
-      return this.mergeRound(task, 'cifix', prompts.ciFailedPrompt(this.github.failedRunLog(task.branch, pull.headRefOid)));
+      return this.mergeRound(task, 'cifix', prompts.ciFailedPrompt(this.github.failedRunLog(pull.headRefName, pull.headRefOid)));
     }
     if (pull.mergeable === 'CONFLICTING') return this.mergeRound(task, 'conflict', prompts.conflictPrompt('', `origin/${this.base()}`));
-    const green = checks.length > 0 && checks.every((state) => PASSED_CHECKS.has(state));
+    const green = checks.length > 0 && checks.every((state) => PASSED_CHECKS.has(state ?? ''));
     if (!green || pull.autoMergeRequest) return;
     task.requeues = (task.requeues ?? 0) + 1;
     this.save();
@@ -379,7 +419,7 @@ export class Builder {
     if (!queued.ok) log(`${task.key}: could not queue PR ${pull.number} (${queued.err.split('\n')[0]})`);
   }
 
-  progress(task) {
+  progress(task: IssueTask): void {
     if (workerAlive(task)) return this.beat(task);
     if (task.retryAt && Date.now() < task.retryAt) return;
     if (task.retryAt || task.relaunch) {
@@ -392,7 +432,7 @@ export class Builder {
     return this.finishRun(task);
   }
 
-  forget(task, { removeWorktree }) {
+  forget(task: IssueTask, { removeWorktree }: { removeWorktree: boolean }): void {
     if (workerAlive(task)) stopWorker(task);
     this.undoReviewEdits(task);
     if (task.worktree) checkpoint(task.worktree, task.issue);
@@ -400,7 +440,7 @@ export class Builder {
     delete this.state.tasks[task.key];
   }
 
-  stillOurs(task, meta) {
+  stillOurs(task: IssueTask, meta: TaskMeta | undefined): boolean {
     if (!meta && task.stage !== 'merging') {
       const { found, issue } = this.github.issueLookup(task.issue);
       if (found && issue?.state !== 'CLOSED') return Boolean(issue);
@@ -416,7 +456,7 @@ export class Builder {
     return true;
   }
 
-  start(meta, reason) {
+  start(meta: TaskMeta, reason: string | null): boolean {
     const claim = this.github.claim(meta.number, { unassign: reason ? meta.assignees : [] });
     if (!claim.won) {
       log(`#${meta.number}: ${claim.winner} claimed it first`);
@@ -431,26 +471,26 @@ export class Builder {
     if (reason) {
       this.github.comment(meta.number, `The builder took this over: ${reason}. It continues from the pushed branch and any handoff notes. To take it back, run node kuba new ${meta.number} --force.`);
     }
-    const task = { key: `${meta.lane}_${meta.number}`, issue: meta.number, title: meta.title, lane: meta.lane, stage: 'build', attempt: 0, reviewRound: 0, takeover: Boolean(reason), sessionId: null, pid: null, claimedAt: Date.now() };
+    const key = `${meta.lane}_${meta.number}`;
     const worktree = openTaskWorktree({ root: this.root, config: this.config, lane: meta.lane, issue: meta.number, title: meta.title });
     if (!worktree.ok) {
-      log(`${task.key}: could not create a worktree (${worktree.error}); it goes back on the board`);
+      log(`${key}: could not create a worktree (${worktree.error}); it goes back on the board`);
       this.github.editIssue(meta.number, { add: [STATUS.todo], remove: ['builder', STATUS.doing], unassign: ['@me'] });
       return false;
     }
-    Object.assign(task, { worktree: worktree.path, branch: worktree.branch });
+    const task: IssueTask = { key, issue: meta.number, title: meta.title, lane: meta.lane, stage: 'build', worktree: worktree.path, branch: worktree.branch, attempt: 0, reviewRound: 0, takeover: Boolean(reason), sessionId: null, pid: null, claimedAt: Date.now() };
     fs.rmSync(path.join(worktree.path, '.kuba', 'blocked.md'), { force: true });
     this.state.tasks[task.key] = task;
     this.launch(task, prompts.buildPrompt(task, this.base()));
     return true;
   }
 
-  takeOver(open, slots) {
+  takeOver(open: readonly TaskMeta[], slots: number): number {
     if (!this.settings.takeover || slots <= 0) return 0;
     const owned = new Set(Object.values(this.state.tasks).map((task) => task.issue));
-    const candidates = open.filter((meta) => [STATUS.doing, STATUS.stalled].includes(meta.status) && !owned.has(meta.number) && !meta.human && !meta.control);
-    const heartbeats = new Map();
-    const stalledAt = new Map();
+    const candidates = open.filter((meta) => (meta.status === STATUS.doing || meta.status === STATUS.stalled) && !owned.has(meta.number) && !meta.human && !meta.control);
+    const heartbeats = new Map<number, number>();
+    const stalledAt = new Map<number, number>();
     for (const meta of candidates) {
       const activity = this.github.activity(meta.number);
       heartbeats.set(meta.number, activity ? activity.heartbeat : Date.now());
@@ -464,7 +504,7 @@ export class Builder {
     return started;
   }
 
-  startNew(open, slots) {
+  startNew(open: readonly TaskMeta[], slots: number): number {
     if (slots <= 0) return 0;
     const active = open.filter((meta) => ACTIVE_STATUSES.includes(meta.status));
     let started = 0;
@@ -474,7 +514,7 @@ export class Builder {
     return started;
   }
 
-  maybeAudit(open) {
+  maybeAudit(open: readonly TaskMeta[]): void {
     if (this.state.audit || Date.now() < (this.state.auditRetryAt ?? 0)) return;
     const settings = this.settings;
     const todo = open.filter((meta) => !meta.control && !meta.human && meta.status === STATUS.todo);
@@ -486,7 +526,7 @@ export class Builder {
     }
   }
 
-  startAudit(open) {
+  startAudit(open: readonly TaskMeta[]): void {
     const key = `audit_${Date.now()}`;
     const worktree = path.join(worktreesOf(this.root), key);
     fetchOrigin(this.root);
@@ -504,7 +544,7 @@ export class Builder {
     this.launch(this.state.audit, prompt, { schema: AUDIT_SCHEMA, readOnly: true });
   }
 
-  fileAuditIssues(report) {
+  fileAuditIssues(report: AuditReport): number {
     const lanes = laneNames(loadLanes(this.root));
     let created = 0;
     for (const gap of (report.issues ?? []).slice(0, this.settings.auditMaxIssues)) {
@@ -523,20 +563,19 @@ export class Builder {
     return created;
   }
 
-  finishAudit(open) {
-    const audit = this.state.audit;
+  finishAudit(audit: Task, open: readonly TaskMeta[]): AuditResult {
     const agent = this.agentFor(audit);
     const result = summarizeRun(audit.logFile, agent, this.settings.permissionMode);
     git(['worktree', 'remove', '--force', audit.worktree], { cwd: this.root, timeout: 120_000 });
     this.state.audit = null;
-    if (HALTING_OUTCOMES.has(result.outcome)) {
+    if (isHaltOutcome(result.outcome)) {
       this.halt = { task: null, agent, outcome: result.outcome, detail: result.detail };
       return 'halt';
     }
-    const report = result.outcome === 'success' ? verdictFrom(agent, result.parsed, AUDIT_SCHEMA) : null;
+    const report = result.outcome === 'success' ? verdictFrom<AuditReport>(agent, result.parsed, AUDIT_SCHEMA) : null;
     if (!report) {
       this.state.auditFailures = (this.state.auditFailures ?? 0) + 1;
-      const minutes = BACKOFF_MINUTES[Math.min(this.state.auditFailures - 1, BACKOFF_MINUTES.length - 1)];
+      const minutes = backoffMinutes(this.state.auditFailures);
       this.state.auditRetryAt = Date.now() + minutes * 60e3;
       log(`audit ended without a result; it runs again in ${minutes} min`);
       return 'retry';
@@ -570,7 +609,7 @@ export class Builder {
     return created > 0 || (report.retry ?? []).length ? 'filed' : 'continue';
   }
 
-  stopAll() {
+  stopAll(): void {
     for (const task of Object.values(this.state.tasks)) {
       if (workerAlive(task)) stopWorker(task);
       if (WORK_STAGES.has(task.stage) || task.stage === 'review') {
@@ -591,8 +630,8 @@ export class Builder {
     this.save();
   }
 
-  stopForHalt(control) {
-    const { task, agent, outcome, detail } = this.halt;
+  stopForHalt(control: ControlIssue | null, halt: Halt): CycleResult {
+    const { task, agent, outcome, detail } = halt;
     this.halt = null;
     const reason = HALT_REASONS[outcome](agent, detail, this.settings.permissionMode);
     if (control) {
@@ -605,12 +644,12 @@ export class Builder {
     return 'stopped';
   }
 
-  describe(task) {
+  describe(task: Task): string {
     if (workerAlive(task)) return 'working';
     return task.retryAt ? 'waiting to retry' : 'idle';
   }
 
-  postBoard(control, summary) {
+  postBoard(control: ControlIssue | null, summary: string): void {
     if (!control || Date.now() - this.lastBoard < BOARD_INTERVAL_MS) return;
     this.lastBoard = Date.now();
     const rows = Object.values(this.state.tasks).map((task) => `| #${task.issue} | ${task.lane} | ${task.stage} | ${this.describe(task)} |`);
@@ -630,7 +669,7 @@ export class Builder {
     this.github.upsertMarkedComment(control.number, MARKERS.statusBoard, body);
   }
 
-  shepherd() {
+  shepherd(): void {
     if (Date.now() - this.lastShepherd < SHEPHERD_INTERVAL_MS) return;
     this.lastShepherd = Date.now();
     const behind = this.github
@@ -643,13 +682,13 @@ export class Builder {
     log(updated.ok ? `PR #${behind.number} was behind ${this.base()}: updated its branch so it can merge` : `PR #${behind.number} is behind and could not be updated: ${updated.err}`);
   }
 
-  catchUp() {
+  catchUp(): void {
     fetchOrigin(this.root);
     const forwarded = fastForwardDefault(this.root);
     if (!forwarded.ok) log(`the main checkout could not catch up with ${baseRef(this.root)} (${forwarded.err}); config and lanes may be stale`);
   }
 
-  cycle() {
+  cycle(): CycleResult {
     this.catchUp();
     this.loadSettings();
     if (!this.worker || !this.reviewer) {
@@ -668,10 +707,7 @@ export class Builder {
       return 'stopped';
     }
     const absent = [this.worker, this.reviewer].find((agent) => !locateAgent(agent));
-    if (absent) {
-      this.halt = { task: null, agent: absent, outcome: 'missing', detail: '' };
-      return this.stopForHalt(control);
-    }
+    if (absent) return this.stopForHalt(control, { task: null, agent: absent, outcome: 'missing', detail: '' });
     this.shepherd();
     const issues = this.github.openIssues();
     if (!issues) {
@@ -684,14 +720,15 @@ export class Builder {
       if (this.stillOurs(task, byNumber.get(task.issue))) this.progress(task);
       if (this.halt) break;
     }
-    if (!this.halt && this.state.audit && !workerAlive(this.state.audit)) {
-      const outcome = this.finishAudit(open);
+    const audit = this.state.audit;
+    if (!this.halt && audit && !workerAlive(audit)) {
+      const outcome = this.finishAudit(audit, open);
       if (outcome === 'complete' || outcome === 'filed') {
         this.save();
         return outcome === 'complete' ? 'complete' : 'working';
       }
     }
-    if (this.halt) return this.stopForHalt(control);
+    if (this.halt) return this.stopForHalt(control, this.halt);
     this.save();
     if (labels.includes(CONTROL.paused)) {
       this.postBoard(control, `paused (${CONTROL.paused}): finishing current tasks, starting nothing new.`);
@@ -706,7 +743,7 @@ export class Builder {
     return 'working';
   }
 
-  markComplete() {
+  markComplete(): void {
     const control = this.github.controlIssue();
     if (control) {
       this.github.editIssue(control.number, { add: ['phase:done'], remove: ['phase:build'] });
@@ -717,14 +754,14 @@ export class Builder {
     log('project complete');
   }
 
-  status() {
+  status(): string {
     const tasks = Object.values(this.state.tasks);
     const lines = tasks.length ? tasks.map((task) => `#${task.issue} ${task.lane} ${task.stage} ${this.describe(task)}`) : ['no tasks in flight'];
     lines.push(`audit: ${this.state.audit ? 'running' : 'none'}; merged since last audit: ${this.state.mergedSinceAudit}; clean audits in a row: ${this.state.cleanAudits}`);
     return lines.join('\n');
   }
 
-  async run() {
+  async run(): Promise<void> {
     this.catchUp();
     this.loadSettings();
     const problems = this.preflight();
@@ -752,11 +789,11 @@ export class Builder {
     log(`builder started in ${this.root} with ${this.agentNames()}`);
     try {
       for (;;) {
-        let outcome;
+        let outcome: CycleResult;
         try {
           outcome = this.cycle();
         } catch (error) {
-          log(`cycle error: ${error.stack ?? error.message}`);
+          log(`cycle error: ${error instanceof Error ? (error.stack ?? error.message) : errorMessage(error)}`);
           outcome = 'error';
         }
         if (outcome === 'complete') {

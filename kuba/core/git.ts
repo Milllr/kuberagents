@@ -1,25 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { run } from './proc.ts';
+import { run, type RunResult } from './proc.ts';
 
 const IN_PROGRESS_MARKERS = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock'];
 const SECRET_LIKE = /(^|\/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.(pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|[^/]*(credential|secret|service[-_]?account)[^/]*\.(json|ya?ml|txt|ini|cfg|toml))$/i;
 
-export function git(args, { cwd, timeout, input } = {}) {
+export type GitOptions = { cwd?: string; timeout?: number; input?: string };
+
+export type Snapshot = { head: string; branch: string | null; untracked: string[] };
+
+export function git(args: readonly string[], { cwd, timeout, input }: GitOptions = {}): RunResult {
   return run('git', args, { cwd, timeout, input });
 }
 
-export function repoRoot(cwd) {
+export function repoRoot(cwd: string): string | null {
   const result = git(['rev-parse', '--show-toplevel'], { cwd });
   return result.ok ? path.resolve(result.out) : null;
 }
 
-export function mainCheckout(cwd) {
+export function mainCheckout(cwd: string): string | null {
   const result = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd });
   return result.ok ? path.dirname(path.resolve(result.out)) : null;
 }
 
-function rebasingBranch(cwd) {
+function rebasingBranch(cwd: string): string | null {
   const markers = git(['rev-parse', '--git-path', 'rebase-merge/head-name', '--git-path', 'rebase-apply/head-name'], { cwd });
   for (const marker of markers.ok ? markers.out.split('\n') : []) {
     try {
@@ -32,13 +36,13 @@ function rebasingBranch(cwd) {
   return null;
 }
 
-export function currentBranch(cwd) {
+export function currentBranch(cwd: string): string {
   const result = git(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd });
   if (!result.ok) return '';
   return result.out === 'HEAD' ? (rebasingBranch(cwd) ?? result.out) : result.out;
 }
 
-export function defaultBranch(cwd) {
+export function defaultBranch(cwd: string): string {
   const head = git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { cwd });
   if (head.ok && head.out.startsWith('origin/')) return head.out.slice('origin/'.length);
   for (const candidate of ['main', 'master']) {
@@ -47,41 +51,41 @@ export function defaultBranch(cwd) {
   return 'main';
 }
 
-export function baseRef(cwd) {
+export function baseRef(cwd: string): string {
   return `origin/${defaultBranch(cwd)}`;
 }
 
-export function isDefaultBranch(branch, cwd) {
+export function isDefaultBranch(branch: string, cwd: string): boolean {
   return branch === 'main' || branch === 'master' || branch === defaultBranch(cwd);
 }
 
-export function fetchOrigin(cwd, timeout = 120_000) {
+export function fetchOrigin(cwd: string, timeout = 120_000): RunResult {
   return git(['fetch', 'origin', '--prune'], { cwd, timeout });
 }
 
-export function fastForwardDefault(root) {
+export function fastForwardDefault(root: string): { ok: boolean; skipped?: boolean; err?: string } {
   if (!isDefaultBranch(currentBranch(root), root)) return { ok: true, skipped: true };
   const merged = git(['merge', '--ff-only', '-q', baseRef(root)], { cwd: root, timeout: 60_000 });
   return merged.ok ? { ok: true } : { ok: false, err: merged.err.split('\n')[0] };
 }
 
-export function mergeBase(cwd, ref) {
+export function mergeBase(cwd: string, ref: string): string | null {
   const result = git(['merge-base', 'HEAD', ref], { cwd });
   return result.ok ? result.out : null;
 }
 
-function operationInProgress(cwd) {
+function operationInProgress(cwd: string): boolean {
   const result = git(['rev-parse', ...IN_PROGRESS_MARKERS.flatMap((marker) => ['--git-path', marker])], { cwd });
   if (!result.ok) return false;
   return result.out.split('\n').some((marker) => fs.existsSync(path.resolve(cwd, marker.trim())));
 }
 
-export function hasChanges(cwd) {
+export function hasChanges(cwd: string): boolean {
   const result = git(['status', '--porcelain'], { cwd });
   return result.ok && result.out.length > 0;
 }
 
-function stageWork(cwd) {
+function stageWork(cwd: string): string[] {
   git(['add', '-u'], { cwd });
   const untracked = git(['ls-files', '-z', '--others', '--exclude-standard'], { cwd });
   const files = untracked.ok ? untracked.out.split('\0').filter(Boolean) : [];
@@ -90,28 +94,28 @@ function stageWork(cwd) {
   return files.filter((file) => SECRET_LIKE.test(file));
 }
 
-export function commitAll(cwd, message) {
+export function commitAll(cwd: string, message: string): { committed: boolean; leftOut: string[] } {
   if (!hasChanges(cwd)) return { committed: false, leftOut: [] };
   const leftOut = stageWork(cwd);
   return { committed: git(['-c', 'kuba.guards=false', 'commit', '-q', '-m', message], { cwd }).ok, leftOut };
 }
 
-export function untrackedFiles(cwd) {
+export function untrackedFiles(cwd: string): string[] {
   const listed = git(['ls-files', '-z', '--others', '--exclude-standard'], { cwd });
   return listed.ok ? listed.out.split('\0').filter(Boolean) : [];
 }
 
-export function snapshot(cwd) {
+export function snapshot(cwd: string): Snapshot | null {
   const head = git(['rev-parse', 'HEAD'], { cwd });
   const branch = git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd });
   return head.ok ? { head: head.out, branch: branch.ok ? branch.out : null, untracked: untrackedFiles(cwd) } : null;
 }
 
-export function restoreSnapshot(cwd, saved) {
+export function restoreSnapshot(cwd: string, saved: Snapshot | null | undefined): { restored: boolean; moved?: boolean; files?: number } {
   if (!saved?.head || !fs.existsSync(cwd)) return { restored: false };
   const branchNow = git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd });
   const switched = Boolean(saved.branch) && (!branchNow.ok || branchNow.out !== saved.branch);
-  if (switched) git(['checkout', '-q', '-f', saved.branch], { cwd });
+  if (switched && saved.branch) git(['checkout', '-q', '-f', saved.branch], { cwd });
   const moved = git(['rev-parse', 'HEAD'], { cwd }).out !== saved.head;
   const added = untrackedFiles(cwd).filter((file) => !saved.untracked.includes(file));
   const dirty = git(['status', '--porcelain', '--untracked-files=no'], { cwd }).out.length > 0;
@@ -121,24 +125,24 @@ export function restoreSnapshot(cwd, saved) {
   return { restored: true, moved: moved || switched, files: added.length };
 }
 
-export function pushBranch(cwd, timeout = 120_000) {
+export function pushBranch(cwd: string, timeout = 120_000): RunResult {
   const plain = git(['push', '-u', 'origin', 'HEAD'], { cwd, timeout });
   if (plain.ok) return plain;
   return git(['push', '--force-with-lease', '--force-if-includes', '-u', 'origin', 'HEAD'], { cwd, timeout });
 }
 
-export function checkpoint(cwd, issue) {
+export function checkpoint(cwd: string, issue: number): boolean {
   if (!fs.existsSync(cwd) || operationInProgress(cwd)) return false;
   commitAll(cwd, `wip: checkpoint (#${issue})`);
   return pushBranch(cwd, 60_000).ok;
 }
 
-export function changedFiles(cwd, base) {
+export function changedFiles(cwd: string, base: string): { ok: true; files: string[] } | { ok: false; error: string } {
   const result = git(['diff', '--name-only', '--no-renames', '-z', `${base}...HEAD`], { cwd, timeout: 60_000 });
   return result.ok ? { ok: true, files: result.out.split('\0').filter(Boolean) } : { ok: false, error: result.err };
 }
 
-function slugify(text, maxLength = 24) {
+function slugify(text: string | null | undefined, maxLength = 24): string {
   const slug = String(text ?? '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
@@ -148,11 +152,11 @@ function slugify(text, maxLength = 24) {
   return slug || 'task';
 }
 
-export function taskBranchName(lane, issue, title) {
+export function taskBranchName(lane: string, issue: number, title: string): string {
   return `${lane}/${issue}_${slugify(title)}`;
 }
 
-export function issueFromBranch(branch) {
+export function issueFromBranch(branch: string | null | undefined): number | null {
   const match = /^[^/]+\/(\d+)(?=_|$)/.exec(branch ?? '');
   return match ? Number(match[1]) : null;
 }

@@ -4,64 +4,77 @@ import { EXIT, fail, usage } from '../core/errors.ts';
 import { readJSON, writeJSONAtomic } from '../core/files.ts';
 import { GitHub } from '../core/github.ts';
 import { laneNames, loadLanes } from '../core/lanes.ts';
-import { loadFeatures } from '../core/spec.ts';
-import { STATUS, plannedIssueBody } from '../core/tasks.ts';
+import { loadFeatures, type Feature } from '../core/spec.ts';
+import { STATUS, plannedIssueBody, type PlannedTask } from '../core/tasks.ts';
 import { checkoutRoot, mainRoot, ok, say } from './output.ts';
+import { defineCommand } from './command.ts';
 
-function dependencyOrder(tasks, alreadyCreated) {
-  const byId = new Map(tasks.map((task) => [task.id, task]));
-  const ordered = [];
-  const placed = new Set();
-  const visit = (task, trail = []) => {
-    if (alreadyCreated.has(task.id) || placed.has(task.id)) return;
-    if (trail.includes(task.id)) fail(`dependency cycle: ${[...trail, task.id].join(' then ')}`);
-    for (const dependency of task.depends ?? []) if (byId.has(dependency)) visit(byId.get(dependency), [...trail, task.id]);
-    placed.add(task.id);
+type CreatedIssues = Record<string, number>;
+
+function dependencyOrder(tasks: readonly PlannedTask[], alreadyCreated: ReadonlySet<string>): PlannedTask[] {
+  const byId = new Map(tasks.map((task) => [String(task.id), task]));
+  const ordered: PlannedTask[] = [];
+  const placed = new Set<string>();
+  const visit = (task: PlannedTask, trail: string[] = []) => {
+    const id = String(task.id);
+    if (alreadyCreated.has(id) || placed.has(id)) return;
+    if (trail.includes(id)) fail(`dependency cycle: ${[...trail, id].join(' then ')}`);
+    for (const dependency of task.depends ?? []) {
+      const next = byId.get(String(dependency));
+      if (next) visit(next, [...trail, id]);
+    }
+    placed.add(id);
     ordered.push(task);
   };
   for (const task of tasks) visit(task);
   return ordered;
 }
 
-function validate(tasks, lanes, created, features) {
-  const problems = [];
-  const ids = new Set();
-  const known = new Set([...tasks.map((task) => task.id), ...Object.keys(created)]);
+function validate(tasks: readonly PlannedTask[], lanes: readonly string[], created: CreatedIssues, features: readonly Feature[] | null): void {
+  const problems: string[] = [];
+  const ids = new Set<string>();
+  const known = new Set([...tasks.map((task) => String(task.id)), ...Object.keys(created)]);
   const featureIds = features ? new Set(features.map((feature) => String(feature.id))) : null;
   for (const [index, task] of tasks.entries()) {
     const name = task.id ?? `task ${index + 1}`;
     if (!task.id) problems.push(`${name} has no id`);
-    else if (ids.has(task.id)) problems.push(`${task.id} appears twice`);
-    ids.add(task.id);
+    else if (ids.has(String(task.id))) problems.push(`${task.id} appears twice`);
+    ids.add(String(task.id));
     if (!task.title) problems.push(`${name} has no title`);
     if (!lanes.includes(task.lane)) problems.push(`${name} has unknown lane "${task.lane}" (lanes: ${lanes.join(', ')})`);
     if (task.feature && featureIds && !featureIds.has(String(task.feature))) problems.push(`${name} names feature ${task.feature}, which is not in docs/features.json`);
     for (const dependency of task.depends ?? []) {
-      if (!known.has(dependency) && !/^\d+$/.test(String(dependency))) problems.push(`${name} depends on "${dependency}", which is not a task in the plan or an issue number`);
+      if (!known.has(String(dependency)) && !/^\d+$/.test(String(dependency))) problems.push(`${name} depends on "${dependency}", which is not a task in the plan or an issue number`);
     }
   }
   if (problems.length) fail(`the plan has problems, so nothing was created:\n${problems.map((problem) => `  * ${problem}`).join('\n')}`);
 }
 
-export const plan = {
+function issueNumberOf(id: string | number, created: CreatedIssues): number | null {
+  const known = Object.hasOwn(created, String(id)) ? created[String(id)] : undefined;
+  return known ?? (/^\d+$/.test(String(id)) ? Number(id) : null);
+}
+
+export const plan = defineCommand({
   name: 'plan',
   usage: 'plan apply <file>',
   summary: 'create the planned tasks as GitHub issues in dependency order (used by /plan)',
   group: 'Plan and build',
   run({ positionals: [action, file] }) {
-    if (action !== 'apply' || !file) usage(this.usage);
+    if (action !== 'apply' || !file) return usage(this.usage);
     const root = mainRoot();
     const here = checkoutRoot();
-    const planned = readJSON(path.resolve(process.cwd(), file), null) ?? fail(`could not read ${file} as JSON`);
-    const tasks = planned.tasks ?? planned;
-    if (!Array.isArray(tasks)) fail('the plan must be {"tasks": [...]}');
+    const planned = readJSON<{ tasks?: unknown } | unknown[] | null>(path.resolve(process.cwd(), file), null) ?? fail(`could not read ${file} as JSON`);
+    const tasks: unknown = Array.isArray(planned) ? planned : planned.tasks;
+    if (!Array.isArray(tasks)) return fail('the plan must be {"tasks": [...]}');
     const mapFile = path.join(root, '.kuba', 'plan-map.json');
-    const created = readJSON(mapFile, {});
-    validate(tasks, laneNames(loadLanes(here)), created, loadFeatures(here));
+    const created = readJSON<CreatedIssues>(mapFile, {});
+    const plannedTasks = tasks as PlannedTask[];
+    validate(plannedTasks, laneNames(loadLanes(here)), created, loadFeatures(here));
     const github = new GitHub({ cwd: root });
-    const ordered = dependencyOrder(tasks, new Set(Object.keys(created)));
+    const ordered = dependencyOrder(plannedTasks, new Set(Object.keys(created)));
     for (const task of ordered) {
-      const depends = (task.depends ?? []).map((id) => created[id] ?? (/^\d+$/.test(String(id)) ? Number(id) : null)).filter(Boolean);
+      const depends = (task.depends ?? []).map((id) => issueNumberOf(id, created)).filter((number): number is number => number !== null);
       const labels = [`lane:${task.lane}`, STATUS.todo, ...(task.demo ? ['demo'] : []), ...(task.kind === 'human' ? ['human'] : [])];
       const number = github.createIssue({ title: task.title, body: plannedIssueBody(task, depends), labels }) ?? fail(`could not create ${task.id} (${task.title})`);
       created[task.id] = number;
@@ -72,4 +85,4 @@ export const plan = {
     say(`\n${ordered.length} issue(s) created; ${Object.keys(created).length} planned in total.`);
     return EXIT.ok;
   },
-};
+});

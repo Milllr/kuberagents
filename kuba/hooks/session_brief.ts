@@ -2,7 +2,7 @@ import path from 'node:path';
 import { loadConfig } from '../core/config.ts';
 import { readText } from '../core/files.ts';
 import { baseRef, git, mergeBase } from '../core/git.ts';
-import { GitHub } from '../core/github.ts';
+import { GitHub, type Issue } from '../core/github.ts';
 import { addSessionContext, runHook } from '../core/hook.ts';
 import { labelNames } from '../core/tasks.ts';
 import { Workspace } from '../core/workspace.ts';
@@ -10,12 +10,12 @@ import { Workspace } from '../core/workspace.ts';
 const HUMAN_WORKFLOW = 'Workflow: plan first, stay in your lane, use contracts/ for every shared shape, verify with evidence, then the human runs /ship. Stuck after two tries: /handoff and stop. Out of usage or done for now: node kuba release <issue> hands it to the builder.';
 const WORKER_WORKFLOW = 'You are an autonomous builder worker. Follow the prompt you were given; nobody will answer questions.';
 
-function laneLines(workspace) {
+function laneLines(workspace: Workspace): string[] {
   if (workspace.onDefaultBranch && workspace.lane !== 'integrator') {
     return ['This is the main checkout on the default branch. Do not edit files here. Start a task worktree with: node kuba new <issue number>.'];
   }
   const lines = [`Branch: ${workspace.branch}. Lane: ${workspace.lane || 'unknown'}.`];
-  const owned = workspace.lanes.lanes[workspace.lane];
+  const owned = workspace.lane ? workspace.lanes.lanes[workspace.lane] : undefined;
   if (owned) {
     lines.push(`You may edit: ${owned.paths.join(', ')}; shared: ${workspace.lanes.shared.join(', ')}.`);
     lines.push(`Integrator only: ${workspace.lanes.integratorOnly.join(', ')}. Edits outside your lane are blocked; ask your human instead of working around it.`);
@@ -23,10 +23,10 @@ function laneLines(workspace) {
   return lines;
 }
 
-function issueLines(workspace) {
+function issueLines(workspace: Workspace): string[] {
   const issue = workspace.issue;
   if (!issue) return [];
-  const found = new GitHub({ cwd: workspace.root }).json(['issue', 'view', String(issue), '--json', 'number,title,body,labels,state'], null, { timeout: 6000 });
+  const found = new GitHub({ cwd: workspace.root }).json<Pick<Issue, 'number' | 'title' | 'body' | 'labels' | 'state'> | null>(['issue', 'view', String(issue), '--json', 'number,title,body,labels,state'], null, { timeout: 6000 });
   if (!found) return [`Your task is issue #${issue}. Read it with: gh issue view ${issue} --comments`];
   const labels = labelNames(found.labels);
   return [
@@ -39,9 +39,9 @@ function issueLines(workspace) {
   ];
 }
 
-function baseLines(root) {
+function baseLines(root: string): string[] {
   const base = baseRef(root);
-  const lines = [];
+  const lines: string[] = [];
   const recent = git(['log', '--oneline', '-8', base], { cwd: root });
   if (recent.ok && recent.out) lines.push(`Last commits on ${base} (as of the last fetch):\n${recent.out}`);
   const behind = git(['rev-list', '--count', `HEAD..${base}`], { cwd: root });
@@ -52,15 +52,15 @@ function baseLines(root) {
   return lines;
 }
 
-function ruleLines(root) {
+function ruleLines(root: string): string[] {
   const { rules } = loadConfig(root);
-  const lines = [];
+  const lines: string[] = [];
   if (rules.comments) lines.push('Code rules: write no comments; names, types and tests carry the intent. node kuba lint checks every change, and the stop hook and CI run it too.');
   for (const ban of rules.bans) lines.push(`Banned: /${ban.pattern}/${ban.files ? ` in ${ban.files.join(', ')}` : ''}. ${ban.message}`);
   return lines;
 }
 
-function decisionLines(root) {
+function decisionLines(root: string): string[] {
   const decisions = readText(path.join(root, 'docs', 'DECISIONS.md'))
     .split('\n')
     .filter((line) => line.trim().startsWith('*'))

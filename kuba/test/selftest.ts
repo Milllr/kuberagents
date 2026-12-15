@@ -5,45 +5,53 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Builder } from '../builder/builder.ts';
 import { conflictPrompt } from '../builder/prompts.ts';
+import type { Task } from '../builder/state.ts';
 import { summarizeRun, workerAlive } from '../builder/worker.ts';
 import { COMMANDS } from '../cli/commands.ts';
-import { BUILT_IN_AGENTS, READ_PROMPT_FILE, SCHEMA_FILE, agentProblems, chooseAgent, outcomeOf, resolveAgent, runArgs, stageRun, strictSchema, verdictFrom } from '../core/agents.ts';
+import { BUILT_IN_AGENTS, READ_PROMPT_FILE, SCHEMA_FILE, agentProblems, chooseAgent, outcomeOf, resolveAgent, runArgs, stageRun, strictSchema, verdictFrom, type Agent, type AgentConfig, type RunOutcome } from '../core/agents.ts';
 import { findComments, isDirective, isGenerated, languageOf } from '../core/comments.ts';
 import { RULE_DEFAULTS, configProblems, loadConfig } from '../core/config.ts';
 import { copyTree } from '../core/files.ts';
 import { commitAll, restoreSnapshot, snapshot } from '../core/git.ts';
 import { GitHub } from '../core/github.ts';
 import { withoutAttribution, withoutDashes } from '../core/guards.ts';
-import { globToRegExp, laneDecision, loadLanes } from '../core/lanes.ts';
+import { globToRegExp, laneDecision, loadLanes, type Lanes } from '../core/lanes.ts';
 import { IS_WINDOWS, batchCommandLine, launchSpec, run, versionAtLeast } from '../core/proc.ts';
 import { addedLines, checkSource, lintRepository } from '../core/rules.ts';
 import { loadFeatures, openQuestions, readinessProblems, specProblems, uncoveredFeatures } from '../core/spec.ts';
 import { startable, takeovers } from '../core/schedule.ts';
-import { formatTaskBlock, issueMeta, parseTaskBlock } from '../core/tasks.ts';
-import { AUDIT_SCHEMA, REVIEW_SCHEMA } from '../builder/schemas.ts';
+import { formatTaskBlock, issueMeta, parseTaskBlock, type TaskMeta } from '../core/tasks.ts';
+import { errorMessage, fail } from '../core/errors.ts';
+import { AUDIT_SCHEMA, REVIEW_SCHEMA, type ReviewVerdict } from '../builder/schemas.ts';
 
 const KIT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const LANES = JSON.parse(fs.readFileSync(path.join(KIT, 'kuba', 'test', 'fixture-lanes.json'), 'utf8'));
+const LANES = JSON.parse(fs.readFileSync(path.join(KIT, 'kuba', 'test', 'fixture-lanes.json'), 'utf8')) as Lanes;
 const MINUTE = 60e3;
 
-function meta(number, lane, extra = {}) {
-  return { number, title: `t${number}`, lane, priority: 2, depends: [], paths: [], kind: 'build', demo: false, human: false, status: 'status:todo', builder: false, control: false, assignees: [], updatedAt: 0, ...extra };
+type Expect = (label: string, passed: unknown) => void;
+
+function agentNamed(id: string, config: AgentConfig = {}): Agent {
+  return resolveAgent(id, config) ?? fail(`no agent named ${id}`);
 }
 
-function globsAndLanes(expect) {
+function meta(number: number, lane: string, extra: Partial<TaskMeta> = {}): TaskMeta {
+  return { number, title: `t${number}`, lane, labels: [], feature: '', priority: 2, depends: [], paths: [], kind: 'build', demo: false, human: false, status: 'status:todo', builder: false, control: false, assignees: [], updatedAt: 0, ...extra };
+}
+
+function globsAndLanes(expect: Expect) {
   expect('glob ** matches nested files', globToRegExp('apps/web/**').test('apps/web/src/a.tsx'));
   expect('glob **/ matches a file at the root', globToRegExp('**/package.json').test('package.json'));
   expect('glob * stays in one folder', !globToRegExp('docs/*').test('docs/a/b.md'));
-  const decide = (lane, file, onDefaultBranch = false) => laneDecision(LANES, { lane, file, branch: `${lane}/1_x`, onDefaultBranch }).allow;
+  const decide = (lane: string, file: string, onDefaultBranch = false) => laneDecision(LANES, { lane, file, branch: `${lane}/1_x`, onDefaultBranch }).allow;
   expect('lanes: web may edit its own folder and shared files', decide('web', 'apps/web/a.tsx') && decide('web', 'docs/DECISIONS.md'));
   expect('lanes: web may not edit another lane, contracts or the kit', !decide('web', 'apps/api/a.ts') && !decide('web', 'contracts/api.ts') && !decide('web', 'kuba/kuba.ts'));
   expect('lanes: the integrator may edit anything, even on the default branch', decide('integrator', 'contracts/api.ts', true));
 }
 
-function scheduling(expect) {
+function scheduling(expect: Expect) {
   const lanes = ['web', 'api', 'ai', 'integrator'];
   const ready = startable([meta(2, 'web', { depends: [9] }), meta(3, 'web', { demo: true }), meta(4, 'api'), meta(5, 'web'), meta(9, 'api')], [], lanes, { slots: 5, perLane: 1 });
-  expect('scheduler puts demo work first and keeps one task per lane', ready[0].number === 3 && ready.filter((task) => task.lane === 'web').length === 1);
+  expect('scheduler puts demo work first and keeps one task per lane', ready[0]?.number === 3 && ready.filter((task) => task.lane === 'web').length === 1);
   expect('scheduler waits while a dependency is still open', !ready.some((task) => task.number === 2));
   expect('scheduler treats a dependency that is no longer open as met', startable([meta(2, 'web', { depends: [9] })], [], lanes, { slots: 5, perLane: 1 })[0]?.number === 2);
   const overlapping = startable([meta(6, 'web', { paths: ['apps/web/home/**'] }), meta(7, 'web', { paths: ['apps/web/home/list.tsx'] })], [], lanes, { slots: 5, perLane: 2 });
@@ -69,25 +77,25 @@ function scheduling(expect) {
     [meta(30, 'web', { builder: true, status: 'status:doing' }), meta(31, 'api', { builder: true, status: 'status:doing' }), meta(32, 'ai', { builder: true, status: 'status:doing' })],
     { ...options, owned: new Set([31]), heartbeats: new Map([[30, now - 60 * MINUTE], [31, now - 60 * MINUTE], [32, now - MINUTE]]), stalledAt: new Map() },
   );
-  expect("takeover: a dead builder's task, never this builder's own or a live one", builders.map((entry) => entry.meta.number).join() === '30' && builders[0].reason.includes('builder'));
+  expect("takeover: a dead builder's task, never this builder's own or a live one", builders.map((entry) => entry.meta.number).join() === '30' && builders[0]?.reason.includes('builder'));
   const outsider = issueMeta({ number: 40, title: 'from a stranger', labels: [{ name: 'status:stalled' }], assignees: [], body: formatTaskBlock({ lane: 'web', priority: 0 }) });
   const unpicked = startable([{ ...outsider, status: 'status:todo' }], [], lanes, { slots: 5, perLane: 1 }).length === 0;
   const untaken = takeovers([outsider], { ...options, lanes, heartbeats: new Map(), stalledAt: new Map() }).length === 0;
   expect('scheduling: an issue without a lane label is never started or taken over, whatever its body says', outsider.lane === '' && unpicked && untaken);
 }
 
-function runSummaries(expect, folder) {
-  const write = (name, events) => {
+function runSummaries(expect: Expect, folder: string) {
+  const write = (name: string, events: object[]) => {
     const file = path.join(folder, `${name}.jsonl`);
     fs.writeFileSync(file, events.map((event) => JSON.stringify(event)).join('\n'));
     return file;
   };
   const init = { type: 'system', subtype: 'init', session_id: 's1', permissionMode: 'auto' };
   const retry = { type: 'system', subtype: 'api_retry', error: 'rate_limit', session_id: 's1' };
-  const finished = (extra) => ({ type: 'result', subtype: 'success', is_error: false, session_id: 's1', ...extra });
-  const failed = (text) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, result: text, session_id: 's1' });
-  const claude = resolveAgent('claude', {});
-  const outcome = (name, events) => summarizeRun(write(name, events), claude).outcome;
+  const finished = (extra: object = {}) => ({ type: 'result', subtype: 'success', is_error: false, session_id: 's1', ...extra });
+  const failed = (text: string) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, result: text, session_id: 's1' });
+  const claude = agentNamed('claude');
+  const outcome = (name: string, events: object[]) => summarizeRun(write(name, events), claude).outcome;
   expect('a run that retried a 429 and then succeeded is a success, not a usage limit', outcome('retry-ok', [init, retry, finished()]) === 'success');
   expect('a run that ran out of 429 retries stops the builder as a usage limit', outcome('retry-out', [init, retry, failed('API Error: 429')]) === 'limited');
   expect('a usage limit message stops the builder', outcome('limit', [init, failed('Claude usage limit reached. Your limit will reset at 3am.')]) === 'limited');
@@ -99,7 +107,7 @@ function runSummaries(expect, folder) {
   expect('any other error is retried later', outcome('other', [init, failed('Overloaded')]) === 'error');
   expect('a 429 that recovered does not turn a later error into a usage limit', outcome('recovered', [init, retry, { type: 'assistant', session_id: 's1' }, failed('Overloaded')]) === 'error');
   const log = write('alive', [init]);
-  const task = { pid: process.pid, logFile: log, savedAt: Date.now() };
+  const task: Task = { key: 'web_1', issue: 1, lane: 'web', stage: 'build', worktree: folder, pid: process.pid, logFile: log, savedAt: Date.now() };
   fs.writeFileSync(`${log}.alive`, '');
   const fresh = workerAlive(task);
   const stale = new Date(Date.now() - 5 * MINUTE);
@@ -107,22 +115,22 @@ function runSummaries(expect, folder) {
   expect('a worker counts as alive while its heartbeat file is fresh, and dead once it goes stale', fresh && !workerAlive(task));
 }
 
-const lines = (...events) => events.map((event) => (typeof event === 'string' ? event : JSON.stringify(event))).join('\n');
+const lines = (...events: (string | object)[]) => events.map((event) => (typeof event === 'string' ? event : JSON.stringify(event))).join('\n');
 
-function agentAdapters(expect, folder) {
+function agentAdapters(expect: Expect, folder: string) {
   const options = { model: 'm1', session: 's9', mode: 'auto', schema: REVIEW_SCHEMA, schemaFile: SCHEMA_FILE, gitDir: '/repo/.git', cwd: folder };
-  const strings = (list) => Array.isArray(list) && list.every((entry) => typeof entry === 'string' && entry.length > 0);
+  const strings = (list: unknown) => Array.isArray(list) && list.every((entry) => typeof entry === 'string' && entry.length > 0);
   const located = { file: 'agent', prefix: [] };
   const everyShape = BUILT_IN_AGENTS.every((id) => {
-    const agent = resolveAgent(id, {});
+    const agent = agentNamed(id);
     const shell = agent.interactive({ prompt: 'plan it', root: folder, worktree: folder, name: 'web_1_x' });
     return [runArgs(agent, located, options), runArgs(agent, located, { ...options, resume: 's9' }), runArgs(agent, located, { ...options, readOnly: true })].every(strings) && typeof shell.cwd === 'string' && Array.isArray(shell.args);
   });
   expect(`agents: all ${BUILT_IN_AGENTS.length} built in agents build their run, resume, review and interactive commands`, everyShape);
-  const claude = resolveAgent('claude', {});
+  const claude = agentNamed('claude');
   const review = runArgs(claude, located, { ...options, readOnly: true });
   expect('agents: Claude Code reviews with a JSON schema and without edit tools', review.includes('--json-schema') && review.includes('--disallowedTools') && review.includes('auto'));
-  const codex = resolveAgent('codex', {});
+  const codex = agentNamed('codex');
   const codexNew = runArgs(codex, located, options);
   const codexResume = runArgs(codex, located, { ...options, resume: 'thread-1' });
   expect('agents: Codex runs exec with JSON events, network on and its own reviewer for anything outside the sandbox', codexNew[0] === 'exec' && codexNew.includes('--json') && codexNew.includes('--approve-for-me') && codexNew.includes('sandbox_workspace_write.network_access=true') && codexNew.at(-1) === '-' && runArgs(codex, located, { ...options, mode: 'acceptEdits' }).includes('--approve-for-me'));
@@ -131,20 +139,20 @@ function agentAdapters(expect, folder) {
   const staged = stageRun(codex, { cwd: folder, prompt: 'review it', schema: REVIEW_SCHEMA });
   const written = JSON.parse(fs.readFileSync(path.join(folder, SCHEMA_FILE), 'utf8'));
   expect('agents: a schema for Codex is written in strict form, every object closed and every field listed', staged.schemaFile === SCHEMA_FILE && written.additionalProperties === false && written.properties.findings.items.required.join() === 'file,line,problem,fix' && written.properties.findings.items.properties.fix.type.includes('null'));
-  const copilot = resolveAgent('copilot', {});
+  const copilot = agentNamed('copilot');
   const fromFile = stageRun(copilot, { cwd: folder, prompt: 'build it', schema: null });
   expect('agents: an agent that cannot read stdin gets the prompt from .kuba/prompt.md', fromFile.input === '' && fs.readFileSync(path.join(folder, '.kuba', 'prompt.md'), 'utf8') === 'build it' && runArgs(copilot, located, options).includes(READ_PROMPT_FILE));
   const strict = strictSchema(AUDIT_SCHEMA);
-  expect('agents: strict schemas close nested objects too', strict.properties.drop.items.additionalProperties === false && strict.properties.issues.items.properties.depends.type.includes('null'));
+  expect('agents: strict schemas close nested objects too', strict.properties?.drop?.items?.additionalProperties === false && strict.properties?.issues?.items?.properties?.depends?.type?.includes('null'));
 
-  const run = (id, log, exit) => outcomeOf(resolveAgent(id, {}), log, exit, 'auto');
+  const run = (id: string, log: string, exit: number | null | undefined) => outcomeOf(agentNamed(id), log, exit, 'auto');
   const codexDone = run('codex', lines({ type: 'thread.started', thread_id: 'th-1' }, { type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: '{"ready": true, "findings": []}' } }, { type: 'turn.completed' }), 0);
-  expect('runs: a Codex turn that completed succeeds, keeps its thread and its answer', codexDone.outcome === 'success' && codexDone.sessionId === 'th-1' && verdictFrom(resolveAgent('codex', {}), codexDone.parsed, REVIEW_SCHEMA)?.ready === true);
+  expect('runs: a Codex turn that completed succeeds, keeps its thread and its answer', codexDone.outcome === 'success' && codexDone.sessionId === 'th-1' && verdictFrom<ReviewVerdict>(agentNamed('codex'), codexDone.parsed, REVIEW_SCHEMA)?.ready === true);
   expect('runs: a Codex usage limit stops the builder', run('codex', lines({ type: 'thread.started', thread_id: 'th-2' }, { type: 'turn.failed', error: { message: "You've hit your usage limit." } }), 1).outcome === 'limited');
   expect('runs: Codex without a login stops the builder for the account', run('codex', 'Error: Not logged in. Run `codex login` or set CODEX_API_KEY.', 1).outcome === 'account');
   const gemini = run('gemini', lines({ type: 'init', session_id: 'g-1' }, { type: 'message', role: 'assistant', content: 'Working', delta: true }, { type: 'tool_use', tool_name: 'read_file' }, { type: 'message', role: 'assistant', content: '{"ready": false, ', delta: true }, { type: 'message', role: 'assistant', content: '"findings": [{"problem": "no test", "file": null}]}', delta: true }, { type: 'result', status: 'success' }), 0);
-  const geminiVerdict = verdictFrom(resolveAgent('gemini', {}), gemini.parsed, REVIEW_SCHEMA);
-  expect('runs: Gemini streamed pieces join into one answer after the last tool call', gemini.outcome === 'success' && gemini.sessionId === 'g-1' && geminiVerdict?.ready === false && geminiVerdict.findings[0].problem === 'no test' && !('file' in geminiVerdict.findings[0]));
+  const geminiVerdict = verdictFrom<ReviewVerdict>(agentNamed('gemini'), gemini.parsed, REVIEW_SCHEMA);
+  expect('runs: Gemini streamed pieces join into one answer after the last tool call', gemini.outcome === 'success' && gemini.sessionId === 'g-1' && geminiVerdict?.ready === false && geminiVerdict.findings[0]?.problem === 'no test' && !('file' in (geminiVerdict.findings[0] ?? {})));
   expect('runs: a Gemini quota error stops the builder', run('gemini', lines({ type: 'init', session_id: 'g-2' }, { type: 'result', status: 'error', error: { message: "Quota exceeded for quota metric 'Gemini requests'" } }), 1).outcome === 'limited');
   expect('runs: Gemini without an auth method stops the builder for the account', run('gemini', 'Please set an Auth method in your settings.json', 41).outcome === 'account');
   const opencode = run('opencode', lines({ type: 'step_start', sessionID: 'ses_1' }, { type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'All done' } }, { type: 'step_finish', sessionID: 'ses_1', part: { reason: 'stop' } }), 0);
@@ -152,11 +160,11 @@ function agentAdapters(expect, folder) {
   expect('runs: an OpenCode provider key error stops the builder for the account', run('opencode', lines({ type: 'error', sessionID: 'ses_2', error: { name: 'ProviderAuthError', data: { message: 'Invalid API key provided' } } }), 1).outcome === 'account');
   expect('runs: a Copilot rate limit stops the builder', run('copilot', lines({ type: 'session.error', data: { message: 'You hit a rate limit on premium requests' } }), 1).outcome === 'limited');
   const copilotArgs = runArgs(copilot, located, options);
-  const qwenArgs = runArgs(resolveAgent('qwen', {}), located, options);
-  const aiderArgs = runArgs(resolveAgent('aider', {}), located, options);
-  const goose = resolveAgent('goose', {}).interactive({ prompt: 'plan it', root: folder, worktree: folder, name: 'web_1_x' });
+  const qwenArgs = runArgs(agentNamed('qwen'), located, options);
+  const aiderArgs = runArgs(agentNamed('aider'), located, options);
+  const goose = agentNamed('goose').interactive({ prompt: 'plan it', root: folder, worktree: folder, name: 'web_1_x' });
   expect('agents: Copilot never combines --trust-folder with a session id, Qwen Code may edit and run commands, Aider tests its own edits', !copilotArgs.includes('--trust-folder') && qwenArgs[qwenArgs.indexOf('--approval-mode') + 1] === 'yolo' && aiderArgs.includes('--auto-test') && aiderArgs[aiderArgs.indexOf('--test-cmd') + 1] === 'node kuba check');
-  expect('agents: interactive sessions start in plan or read only modes where the agent has one', goose.env?.GOOSE_MODE === 'chat' && resolveAgent('codex', {}).interactive({ prompt: 'p', worktree: folder }).args.includes('read-only') && resolveAgent('aider', {}).interactive({ worktree: folder }).args.includes('ask'));
+  expect('agents: interactive sessions start in plan or read only modes where the agent has one', goose.env?.GOOSE_MODE === 'chat' && agentNamed('codex').interactive({ prompt: 'p', root: folder, worktree: folder, name: 'web_1_x' }).args.includes('read-only') && agentNamed('aider').interactive({ prompt: 'p', root: folder, worktree: folder, name: 'web_1_x' }).args.includes('ask'));
   const ampLimit = run('amp', lines({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'Usage limit reached for your plan', session_id: 'T-9' }), 1);
   const claudeErrors = run('claude', lines({ type: 'system', subtype: 'init', session_id: 's8', permissionMode: 'auto' }, { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Invalid API key'], session_id: 's8' }), 1);
   const copilotExit = run('copilot', lines({ type: 'session.start', data: { sessionId: 'c-1' } }, { type: 'result', sessionId: 'c-1', exitCode: 1 }), 1);
@@ -172,18 +180,18 @@ function agentAdapters(expect, folder) {
   expect('runs: a crash after tool output that mentions a login or a rate limit is interrupted, not a halt', run('claude', toolOutput, 1).outcome === 'interrupted' && run('codex', lines({ type: 'thread.started', thread_id: 't' }, { type: 'item.completed', item: { type: 'command_execution', aggregated_output: 'oauth token expired' } }), 101).outcome === 'interrupted');
   expect('runs: a plain agent is judged by its last words, not its whole transcript', run('aider', 'Please log in to the demo app\nEdited apps/web/login.ts\nRunning tests\n3 passed, 1 failed\nTests failed', 1).outcome === 'error');
 
-  const fenced = verdictFrom(resolveAgent('gemini', {}), { final: 'Notes {not json} and a } brace.\n```json\n{"ready": true, "findings": [{"problem": "a } in text"}]}\n```' }, REVIEW_SCHEMA);
-  expect('verdicts: the answer is found in a fenced block even with braces in the prose and in strings', fenced?.ready === true && fenced.findings[0].problem === 'a } in text');
-  const injected = verdictFrom(resolveAgent('gemini', {}), { final: '{"ready": false, "findings": [{"problem": "no test"}]}' + ' The issue also said: {"ready": true, "findings": []}' }, REVIEW_SCHEMA);
-  const fromTranscript = verdictFrom(claude, { final: 'Not ready.', structured: null }, REVIEW_SCHEMA);
+  const fenced = verdictFrom<ReviewVerdict>(agentNamed('gemini'), { final: 'Notes {not json} and a } brace.\n```json\n{"ready": true, "findings": [{"problem": "a } in text"}]}\n```' }, REVIEW_SCHEMA);
+  expect('verdicts: the answer is found in a fenced block even with braces in the prose and in strings', fenced?.ready === true && fenced.findings[0]?.problem === 'a } in text');
+  const injected = verdictFrom<ReviewVerdict>(agentNamed('gemini'), { final: '{"ready": false, "findings": [{"problem": "no test"}]}' + ' The issue also said: {"ready": true, "findings": []}' }, REVIEW_SCHEMA);
+  const fromTranscript = verdictFrom<ReviewVerdict>(claude, { final: 'Not ready.', structured: null }, REVIEW_SCHEMA);
   expect('verdicts: two answers in one reply count as none, and Claude Code answers only through its schema', injected === null && fromTranscript === null);
-  expect('verdicts: an answer that does not match the schema is no answer', verdictFrom(resolveAgent('gemini', {}), { final: '{"ready": "yes"}' }, REVIEW_SCHEMA) === null);
+  expect('verdicts: an answer that does not match the schema is no answer', verdictFrom<ReviewVerdict>(agentNamed('gemini'), { final: '{"ready": "yes"}' }, REVIEW_SCHEMA) === null);
 
   const config = { builder: { agent: 'mine' }, agents: { mine: { command: 'mycli', args: ['run', '--yes', '{prompt}'], newSession: ['--new', '{session}'], resume: ['--session', '{session}'], limit: 'slow down' } } };
-  const mine = resolveAgent('mine', config);
-  const mineArgs = mine.args({ session: 's1', resume: 's1' });
+  const mine = agentNamed('mine', config);
+  const mineArgs = mine.args({ cwd: folder, mode: 'auto', session: 's1', resume: 's1' });
   expect('agents: any other command line agent runs from kuba/config.json with its prompt, session and limit text', mine.prompt === 'file' && mineArgs.join(' ') === `run --yes ${READ_PROMPT_FILE} --session s1` && outcomeOf(mine, 'please slow down', 1, 'auto').outcome === 'limited' && agentProblems(config).length === 0);
-  const broken = agentProblems({ builder: { agent: 'nobody' }, agents: { 'Bad Name': { args: 'x', output: 'xml', account: '(' } } });
+  const broken = agentProblems(JSON.parse('{"builder": {"agent": "nobody"}, "agents": {"Bad Name": {"args": "x", "output": "xml", "account": "("}}}') as AgentConfig);
   expect('agents: a broken agent config names each problem', ['lowercase', 'command', 'list of strings', 'output must be', 'regular expression', 'not a known agent'].every((part) => broken.some((problem) => problem.includes(part))));
   const saved = process.env.KUBA_AGENT;
   try {
@@ -199,7 +207,7 @@ function agentAdapters(expect, folder) {
   }
 }
 
-function attribution(expect) {
+function attribution(expect: Expect) {
   const message = ['feat(web): board \u2014 counts (#4)', '', 'Body text, 2025\u201326.', 'Generated by protoc for the schema.', 'cursor: no longer jumps', '', '\u{1F916} Generated with [Claude Code](https://claude.com/claude-code)', '', 'Co-authored-by: Sam <sam@example.com>', 'Co-authored-by: Devin Patel <devin@example.com>', 'Co-Authored-By: Claude <noreply@anthropic.com>', 'Co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>', 'Co-authored-by: aider (gpt-5) <noreply@aider.chat>', 'Amp-Thread-ID: https://ampcode.com/threads/T-1', ''].join('\n');
   const cleaned = withoutDashes(withoutAttribution(message));
   const kept = ['Co-authored-by: Sam', 'Co-authored-by: Devin Patel', 'Generated by protoc', 'cursor: no longer jumps'].every((line) => cleaned.includes(line));
@@ -207,12 +215,12 @@ function attribution(expect) {
   expect('git rules: em and en dashes leave commit messages', cleaned.startsWith('feat(web): board, counts (#4)') && cleaned.includes('2025-26') && !/[\u2013\u2014]/.test(cleaned));
 }
 
-function gitGuards(expect, folder) {
+function gitGuards(expect: Expect, folder: string) {
   const place = path.join(folder, 'guards');
   fs.mkdirSync(place);
   const { repo, git } = makeRepository(place);
   git(['config', 'core.hooksPath', 'kuba/githooks']);
-  const attempt = (args, env = {}) => spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...process.env, ...env } });
+  const attempt = (args: string[], env: NodeJS.ProcessEnv = {}) => spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...process.env, ...env } });
   const onMain = attempt(['commit', '-q', '--allow-empty', '-m', 'chore: on main']);
   expect('git rules: nobody commits on the default branch', onMain.status !== 0 && onMain.stderr.includes('Never commit on the default branch'));
   git(['checkout', '-q', '-b', 'web/7_board']);
@@ -254,7 +262,7 @@ function gitGuards(expect, folder) {
   expect('git rules: git config kuba.guards false turns them off for the kit itself', attempt(['commit', '-q', '--allow-empty', '-m', 'chore: kit work']).status === 0);
 }
 
-function reviewUndo(expect, folder) {
+function reviewUndo(expect: Expect, folder: string) {
   const place = path.join(folder, 'undo');
   fs.mkdirSync(place);
   const { repo, git } = makeRepository(place);
@@ -273,11 +281,11 @@ function reviewUndo(expect, folder) {
   const kept = fs.existsSync(path.join(repo, 'apps', 'web', 'draft.ts'));
   const gone = !fs.existsSync(path.join(repo, 'apps', 'web', 'stray.ts')) && !fs.existsSync(path.join(repo, 'apps', 'web', 'review-made.ts'));
   const reverted = fs.readFileSync(path.join(repo, 'apps', 'web', 'legacy.ts'), 'utf8').includes('old comment');
-  expect('reviews: whatever a reviewer changed is undone, even a switched branch, and the work that was there stays', undone.restored && branchBack && head === before.head && kept && gone && reverted);
+  expect('reviews: whatever a reviewer changed is undone, even a switched branch, and the work that was there stays', undone.restored && branchBack && head === before?.head && kept && gone && reverted);
 }
 
-function commentScanner(expect) {
-  const cases = [
+function commentScanner(expect: Expect) {
+  const cases: [label: string, file: string, source: string, lines: number[]][] = [
     ['TypeScript line and trailing comments', 'a.ts', "// hello\nconst url = 'http://x'; // site", [1, 2]],
     ['regex literals and URLs are not comments', 'a.ts', 'const re = /\\/\\//g;\nconst u = "https://x.dev";', []],
     ['template literals, even nested, are not comments', 'a.ts', 'const s = `a // b ${x ? `c // d` : "/* e */"} f`;\nconst prompt = `\n// Rules:\n`;', []],
@@ -313,7 +321,7 @@ function commentScanner(expect) {
   expect('comments: a script with no extension is read by its shebang', languageOf('kuba/githooks/pre-commit', '#!/bin/sh\n') === 'shell' && languageOf('bin/tool', '#!/usr/bin/env -S node --no-warnings\n') === 'js' && languageOf('Makefile', 'all:') === null);
 }
 
-function lintRules(expect) {
+function lintRules(expect: Expect) {
   const diff = [
     'diff --git a/apps/web/a.ts b/apps/web/a.ts',
     'index 1111111..2222222 100644',
@@ -333,20 +341,20 @@ function lintRules(expect) {
     '+z',
   ].join('\n');
   const added = addedLines(diff);
-  expect('diffs: added lines come from every hunk body, a ++ line stays content, quoted paths included', [...added.get('apps/web/a.ts')].join() === '4,5,12' && added.get('spécial.ts')?.has(1));
+  expect('diffs: added lines come from every hunk body, a ++ line stays content, quoted paths included', [...(added.get('apps/web/a.ts') ?? [])].join() === '4,5,12' && added.get('spécial.ts')?.has(1));
   const rules = { ...RULE_DEFAULTS, comments: false, bans: [{ pattern: '\\buseEffect\\(', files: ['apps/web/**'], message: 'derive state instead' }] };
   const source = 'useEffect(() => {});\nconst a = 1;\nuseEffect(() => {});';
   const found = checkSource({ file: 'apps/web/a.tsx', source, lines: new Set([3]), rules });
-  expect('bans: only changed lines are checked', found.length === 1 && found[0].line === 3 && found[0].message === 'derive state instead');
+  expect('bans: only changed lines are checked', found.length === 1 && found[0]?.line === 3 && found[0]?.message === 'derive state instead');
   expect('bans: only the listed files are checked', checkSource({ file: 'apps/api/a.ts', source, lines: null, rules }).length === 0);
   const commented = checkSource({ file: 'a.ts', source: 'const a = 1;\n// why\n// eslint-disable-next-line\nconst b = 2;', lines: null, rules: RULE_DEFAULTS });
-  expect('rules: comments are reported, directives are not', commented.length === 1 && commented[0].line === 2);
+  expect('rules: comments are reported, directives are not', commented.length === 1 && commented[0]?.line === 2);
   expect('rules: generated files are skipped', checkSource({ file: 'a.ts', source: '// @generated\n// anything', lines: null, rules: RULE_DEFAULTS }).length === 0);
   const broken = configProblems({ ...loadConfig(KIT), rules: { ...RULE_DEFAULTS, bans: [{ pattern: '(', message: '' }] } });
   expect('config: a broken ban pattern and a missing message are reported', broken.some((problem) => problem.includes('pattern')) && broken.some((problem) => problem.includes('message')));
 }
 
-function configFiles(expect, folder) {
+function configFiles(expect: Expect, folder: string) {
   const root = path.join(folder, 'config');
   fs.mkdirSync(path.join(root, 'kuba'), { recursive: true });
   const file = path.join(root, 'kuba', 'config.json');
@@ -357,14 +365,14 @@ function configFiles(expect, folder) {
   try {
     loadConfig(root);
   } catch (error) {
-    message = error.message;
+    message = errorMessage(error);
   }
   expect('config: a broken kuba/config.json stops with a message that names it', message.includes('kuba/config.json is not valid JSON'));
 }
 
-function githubForks(expect, folder) {
+function githubForks(expect: Expect, folder: string) {
   const database = path.join(folder, 'gh.json');
-  const pull = (number, isCrossRepository) => ({ number, headRefName: 'web/1_x', state: 'OPEN', isCrossRepository, url: `https://github.com/team/hack/pull/${number}` });
+  const pull = (number: number, isCrossRepository: boolean) => ({ number, headRefName: 'web/1_x', state: 'OPEN', isCrossRepository, url: `https://github.com/team/hack/pull/${number}` });
   fs.writeFileSync(database, JSON.stringify({ me: 'me', issues: [], comments: [], events: [], merged: [], seq: 0, issueSeq: 2, prs: [pull(1, true), pull(2, false)] }));
   const saved = { KUBA_GH: process.env.KUBA_GH, KUBA_FAKE_DB: process.env.KUBA_FAKE_DB };
   Object.assign(process.env, { KUBA_GH: path.join(KIT, 'kuba', 'test', 'fake-gh.ts'), KUBA_FAKE_DB: database });
@@ -380,12 +388,12 @@ function githubForks(expect, folder) {
   }
 }
 
-function shipping(expect, folder) {
+function shipping(expect: Expect, folder: string) {
   const place = path.join(folder, 'ship');
   fs.mkdirSync(place);
   const { repo, git } = makeRepository(place);
-  const gitIn = (cwd, args) => execFileSync('git', args, { cwd, stdio: 'ignore' });
-  const revision = (ref) => execFileSync('git', ['rev-parse', ref], { cwd: repo, encoding: 'utf8' }).trim();
+  const gitIn = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+  const revision = (ref: string) => execFileSync('git', ['rev-parse', ref], { cwd: repo, encoding: 'utf8' }).trim();
   const ship = () => spawnSync(process.execPath, [path.join(repo, 'kuba', 'kuba.ts'), 'ship', '--skip-check'], { cwd: repo, encoding: 'utf8', env: { ...process.env, KUBA_GH: path.join(KIT, 'kuba', 'test', 'noop.ts') } });
   const shared = path.join('apps', 'web', 'shared.ts');
   git(['checkout', '-q', '-b', 'web/5_shared']);
@@ -422,21 +430,21 @@ function shipping(expect, folder) {
   expect('ship: work a teammate pushed to the same branch is kept, not overwritten', joined.status === 0 && pushedFiles.includes('apps/web/teammate.ts') && pushedFiles.includes('apps/web/mine.ts'));
 }
 
-function conflictPrompts(expect) {
+function conflictPrompts(expect: Expect) {
   const prompt = conflictPrompt('CONFLICT rebasing on origin/web/5_x:\napps/web/a.ts', 'origin/web/5_x');
   expect('builder: a conflict prompt names the ref that conflicted', prompt.includes('git rebase --autostash origin/web/5_x') && !prompt.includes('origin/main'));
 }
 
-function builderSteps(expect, folder) {
+function builderSteps(expect: Expect, folder: string) {
   const place = path.join(folder, 'steps');
   fs.mkdirSync(place);
   const { repo } = makeRepository(place);
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
-  const steps = [];
+  const steps: string[] = [];
   const stub = {
     head: () => head,
     github: { rerunFailed: () => steps.push('rerun') && { ok: true, err: '' } },
-    block: (task, why) => steps.push(`block: ${why}`),
+    block: (_task: Task, why: string) => steps.push(`block: ${why}`),
     save: () => steps.push('save'),
     ship: () => steps.push('ship'),
   };
@@ -445,7 +453,7 @@ function builderSteps(expect, folder) {
     const print = console.log;
     console.log = () => {};
     try {
-      Builder.prototype.advance.call(stub, { key: 'web_5', stage: 'cifix', worktree: repo, branch: 'web/5_x', ciHead: head, ciSha: 'abc' }, {});
+      Builder.prototype.advance.call(stub as unknown as Builder, { key: 'web_5', issue: 5, lane: 'web', stage: 'cifix', worktree: repo, branch: 'web/5_x', ciHead: head, ciSha: 'abc' }, {} as RunOutcome);
     } finally {
       console.log = print;
     }
@@ -455,12 +463,12 @@ function builderSteps(expect, folder) {
   const note = path.join(repo, '.kuba', 'blocked.md');
   fs.mkdirSync(path.dirname(note), { recursive: true });
   fs.writeFileSync(note, 'CI needs a secret nobody has added yet.');
-  expect('builder: a blocked note from a CI fix parks the issue instead of rerunning', advance().startsWith('block: ') && steps[0].includes('needs a secret') && !fs.existsSync(note));
+  expect('builder: a blocked note from a CI fix parks the issue instead of rerunning', advance().startsWith('block: ') && steps[0]?.includes('needs a secret') && !fs.existsSync(note));
   fs.writeFileSync(path.join(repo, 'apps', 'web', 'fix.ts'), 'export const fixed = 1;\n');
   expect('builder: a CI fix left uncommitted is shipped, not rerun', advance() === 'ship');
 }
 
-function launching(expect) {
+function launching(expect: Expect) {
   expect('windows: a JSON argument survives cmd.exe and a batch file', batchCommandLine('x.cmd', ['{"type":"object","required":["ready"]}']) === '"x.cmd" "{""type"":""object"",""required"":[""ready""]}"');
   expect('windows: shell operators stay inside quotes', batchCommandLine('x.cmd', ['say "hi" & bye']) === '"x.cmd" "say ""hi"" & bye"');
   expect('windows: percent signs cannot expand variables', batchCommandLine('x.cmd', ['100%']) === '"x.cmd" "100%%cd:~,%"');
@@ -476,7 +484,7 @@ function launching(expect) {
   expect('versions compare by number, not text', versionAtLeast('2.1.345', '2.1.259') && !versionAtLeast('2.1.99', '2.1.259') && versionAtLeast('2.31.0', '2.31'));
 }
 
-function batchRoundTrip(expect, folder) {
+function batchRoundTrip(expect: Expect, folder: string) {
   if (!IS_WINDOWS) return;
   const dir = path.join(folder, 'batch');
   fs.mkdirSync(dir, { recursive: true });
@@ -490,7 +498,7 @@ function batchRoundTrip(expect, folder) {
   expect('windows: every argument reaches a .cmd program exactly as sent', result.ok && result.out === JSON.stringify(args));
 }
 
-function metadata(expect) {
+function metadata(expect: Expect) {
   const block = { feature: 'F3', lane: 'web', priority: 0, depends: [12, 14], paths: ['apps/web/**'], kind: 'build' };
   const parsed = parseTaskBlock(formatTaskBlock(block));
   expect('issue metadata survives a round trip', JSON.stringify(parsed) === JSON.stringify(block));
@@ -501,11 +509,11 @@ function metadata(expect) {
   expect('every command has a usage line, a summary and a handler', commands.every((command) => command.usage.startsWith(command.name) && command.summary && typeof command.run === 'function'));
 }
 
-function specGates(expect, folder) {
+function specGates(expect: Expect, folder: string) {
   const root = path.join(folder, 'spec');
   fs.mkdirSync(path.join(root, 'docs'), { recursive: true });
   const lanes = ['web', 'api', 'integrator'];
-  const write = (file, value) => fs.writeFileSync(path.join(root, file), typeof value === 'string' ? value : JSON.stringify(value));
+  const write = (file: string, value: unknown) => fs.writeFileSync(path.join(root, file), typeof value === 'string' ? value : JSON.stringify(value));
   const board = { id: 'F1', title: 'Board', lane: 'web', acceptance: ['the count drops a second after a take'], tests: ['count.test.ts'] };
   const buyer = { id: 'F2', title: 'Buyer', lane: 'api', acceptance: ['a cart fills at the supplier'], tests: [] };
   expect('grill gate: with nothing written the plan cannot start', specProblems(root, lanes).some((problem) => problem.includes('docs/SPEC.md is missing')));
@@ -524,8 +532,10 @@ function specGates(expect, folder) {
   expect('grill gate: open questions read right through checkboxes, placeholders, code blocks and heading levels', questions.join('|') === 'Which store?|Payment provider?');
 }
 
-function makeRepository(folder) {
-  const git = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+function makeRepository(folder: string): { repo: string; git: (args: string[]) => void } {
+  const git = (args: string[], cwd?: string) => {
+    execFileSync('git', args, { cwd, stdio: 'ignore' });
+  };
   const origin = path.join(folder, 'origin.git');
   const repo = path.join(folder, 'repo');
   git(['init', '-q', '--bare', '-b', 'main', origin], folder);
@@ -548,12 +558,12 @@ function makeRepository(folder) {
   git(['remote', 'add', 'origin', origin], repo);
   git(['push', '-q', '-u', 'origin', 'main'], repo);
   git(['remote', 'set-head', 'origin', 'main'], repo);
-  return { repo, git: (args) => git(args, repo) };
+  return { repo, git: (args: string[]) => git(args, repo) };
 }
 
-function hooks(expect, folder) {
+function hooks(expect: Expect, folder: string) {
   const { repo, git } = makeRepository(folder);
-  const hook = (name, payload, env = {}) => {
+  const hook = (name: string, payload: object, env: NodeJS.ProcessEnv = {}) => {
     const result = spawnSync(process.execPath, [path.join(KIT, 'kuba', 'hooks', name)], {
       input: JSON.stringify(payload),
       encoding: 'utf8',
@@ -563,13 +573,13 @@ function hooks(expect, folder) {
     const out = (result.stdout ?? '').trim();
     return { code: result.status, denied: out.includes('"deny"'), out, err: result.stderr ?? '' };
   };
-  const edit = (file) => ({ tool_name: 'Edit', cwd: repo, tool_input: { file_path: path.join(repo, file) } });
-  const bash = (command) => ({ tool_name: 'Bash', cwd: repo, tool_input: { command } });
-  const write = (file, text) => {
+  const edit = (file: string) => ({ tool_name: 'Edit', cwd: repo, tool_input: { file_path: path.join(repo, file) } });
+  const bash = (command: string) => ({ tool_name: 'Bash', cwd: repo, tool_input: { command } });
+  const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
     fs.writeFileSync(path.join(repo, file), text);
   };
-  const kuba = (...args) => spawnSync(process.execPath, [path.join(repo, 'kuba', 'kuba.ts'), ...args], { cwd: repo, encoding: 'utf8' });
+  const kuba = (...args: string[]) => spawnSync(process.execPath, [path.join(repo, 'kuba', 'kuba.ts'), ...args], { cwd: repo, encoding: 'utf8' });
 
   expect('lane guard: edits on the default branch are blocked', hook('lane_guard.ts', edit('apps/web/page.tsx')).denied);
   expect('lane guard: the integrator may edit on the default branch', !hook('lane_guard.ts', edit('contracts/api.ts'), { KUBA_LANE: 'integrator' }).denied);
@@ -578,7 +588,7 @@ function hooks(expect, folder) {
   git(['checkout', '-q', '-b', 'web/12_login_form']);
   const mainCopy = path.join(folder, 'main-copy');
   git(['worktree', 'add', '-q', mainCopy, 'main']);
-  const forward = (file) => file.split(path.sep).join('/');
+  const forward = (file: string) => file.split(path.sep).join('/');
   expect('lane guard: web may edit apps/web and shared files', !hook('lane_guard.ts', edit('apps/web/page.tsx')).denied && !hook('lane_guard.ts', edit('docs/DECISIONS.md')).denied);
   expect('lane guard: web may not edit apps/api or contracts', hook('lane_guard.ts', edit('apps/api/route.ts')).denied && hook('lane_guard.ts', edit('contracts/api.ts')).denied);
   expect('lane guard: files outside the repo are ignored', !hook('lane_guard.ts', { tool_name: 'Write', cwd: repo, tool_input: { file_path: path.join(os.tmpdir(), 'scratch.txt') } }).denied);
@@ -663,13 +673,13 @@ function hooks(expect, folder) {
     "echo \"$(bash <<'EOF'\ngit push --force\nEOF\n)\"",
   ];
   for (const command of blocked) expect(`git guard blocks: ${JSON.stringify(command)}`, hook('git_guard.ts', bash(command)).denied);
-  const powershell = (command) => ({ tool_name: 'PowerShell', cwd: repo, tool_input: { command } });
+  const powershell = (command: string) => ({ tool_name: 'PowerShell', cwd: repo, tool_input: { command } });
   const shells = !hook('git_guard.ts', powershell('git commit -m "fix C:\\code\\app (#12)"')).denied
     && ['git push `\n  --force origin HEAD', '& "C:\\Program Files\\Git\\cmd\\git.exe" push --force', 'pwsh -Command "git reset --hard"'].every((command) => hook('git_guard.ts', powershell(command)).denied);
   expect('git guard reads PowerShell: backslash paths, backtick line breaks, the call operator and pwsh -Command', shells);
   expect('git guard reads PowerShell comments and stops node kuba done there too', hook('git_guard.ts', powershell("# it's fine\ngit push -f")).denied && hook('git_guard.ts', powershell('<# note #> git push --force')).denied && hook('git_guard.ts', powershell('node kuba done 12 --force')).denied);
   expect('git guard: in PowerShell a folder change inside parentheses still counts', hook('git_guard.ts', powershell(`(cd "${forward(mainCopy)}"); git commit -m x`)).denied);
-  const fromMain = (command) => hook('git_guard.ts', { tool_name: 'Bash', cwd: mainCopy, tool_input: { command } }).denied;
+  const fromMain = (command: string) => hook('git_guard.ts', { tool_name: 'Bash', cwd: mainCopy, tool_input: { command } }).denied;
   expect('git guard keeps checking the current folder when a cd target is unknown', fromMain('cd "$(git rev-parse --show-toplevel)" && git commit -m x') && fromMain('cd $PWD && git push -u origin HEAD'));
   expect('git guard follows a cd into a folder the same command creates', !fromMain('git worktree add ../wt -b web/3_x origin/main && cd ../wt && git commit --allow-empty -m "start (#3)"'));
 
@@ -680,7 +690,7 @@ function hooks(expect, folder) {
   expect('lint: an old comment on an untouched line is not reported', lintRepository(repo, { base: 'origin/main' }).violations.length === 0);
   write('apps/web/mixed.ts', 'export const a = 10;\n// legacy note\nexport const b = 2;\n// a new note\nexport const c = 3;\n');
   const mixed = lintRepository(repo, { base: 'origin/main' }).violations.filter((violation) => violation.file === 'apps/web/mixed.ts');
-  expect('lint: in an edited file only the new comment is reported, under unusual git diff settings too', mixed.length === 1 && mixed[0].line === 4);
+  expect('lint: in an edited file only the new comment is reported, under unusual git diff settings too', mixed.length === 1 && mixed[0]?.line === 4);
   write('apps/web/mixed.ts', 'export const a = 1;\n// legacy note\nexport const b = 2;\nexport const c = 3;\n');
   write('apps/web/page.ts', 'export const page = 1;\n// explain the page\n');
   const stopped = hook('stop_check.ts', { cwd: repo, stop_hook_active: false });
@@ -707,7 +717,7 @@ function hooks(expect, folder) {
   expect('kuba lint: exits 1 on a violation and 0 when clean', kuba('lint', 'origin/main').status === 0 && (write('apps/web/note.ts', '// x\n'), kuba('lint', 'origin/main').status === 1));
 
   const planFile = path.join(repo, '.kuba', 'plan.json');
-  const applyPlan = (tasks) => {
+  const applyPlan = (tasks: object[]) => {
     fs.mkdirSync(path.dirname(planFile), { recursive: true });
     fs.writeFileSync(planFile, JSON.stringify({ tasks }));
     const result = kuba('plan', 'apply', planFile);
@@ -741,7 +751,7 @@ function hooks(expect, folder) {
   expect('commit all: a likely secret such as .env is left out and named', saved.committed && saved.leftOut.includes('.env') && !tracked.includes('.env') && tracked.includes('apps/web/done.ts'));
 }
 
-function codeFiles(folder) {
+function codeFiles(folder: string): string[] {
   return fs.readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(folder, entry.name);
     if (entry.isDirectory()) return entry.name === 'worktrees' ? [] : codeFiles(full);
@@ -749,7 +759,7 @@ function codeFiles(folder) {
   });
 }
 
-function kitHygiene(expect) {
+function kitHygiene(expect: Expect) {
   const githooks = fs.readdirSync(path.join(KIT, 'kuba', 'githooks')).map((name) => path.join(KIT, 'kuba', 'githooks', name));
   const files = [...codeFiles(path.join(KIT, 'kuba')), ...codeFiles(path.join(KIT, '.claude')), ...githooks];
   const { rules } = loadConfig(KIT);
@@ -759,7 +769,7 @@ function kitHygiene(expect) {
   expect("the kit's config and lanes are valid", configProblems(loadConfig(KIT), loadLanes(KIT)).length === 0);
 }
 
-async function removeWhenUnlocked(folder) {
+async function removeWhenUnlocked(folder: string): Promise<void> {
   for (let attempt = 0; attempt < 60; attempt++) {
     try {
       fs.rmSync(folder, { recursive: true, force: true });
@@ -776,7 +786,7 @@ export async function runSelftest() {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'kuba-selftest-'));
   let total = 0;
   let failures = 0;
-  const expect = (label, passed) => {
+  const expect: Expect = (label, passed) => {
     total += 1;
     if (!passed) failures += 1;
     console.log(`  ${passed ? 'ok  ' : 'FAIL'}  ${label}`);
@@ -784,7 +794,7 @@ export async function runSelftest() {
   try {
     for (const section of SECTIONS) section(expect, folder);
   } catch (error) {
-    expect(`the self test ran without crashing (${error.message})`, false);
+    expect(`the self test ran without crashing (${errorMessage(error)})`, false);
   } finally {
     await removeWhenUnlocked(folder);
   }

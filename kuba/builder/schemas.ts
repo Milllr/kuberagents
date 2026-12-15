@@ -1,4 +1,14 @@
-export const REVIEW_SCHEMA = {
+import type { JsonSchema } from '../core/agents.ts';
+
+export type Finding = { file?: string; line?: string; problem: string; fix?: string };
+
+export type ReviewVerdict = { ready: boolean; findings: Finding[] };
+
+export type AuditIssue = { title: string; lane: string; body: string; feature?: string; priority?: number; demo?: boolean; kind?: string; depends?: number[]; paths?: string[] };
+
+export type AuditReport = { complete: boolean; summary: string; issues: AuditIssue[]; retry?: number[]; drop?: { number: number; reason: string }[] };
+
+export const REVIEW_SCHEMA: JsonSchema = {
   type: 'object',
   properties: {
     ready: { type: 'boolean' },
@@ -14,7 +24,7 @@ export const REVIEW_SCHEMA = {
   required: ['ready', 'findings'],
 };
 
-export const AUDIT_SCHEMA = {
+export const AUDIT_SCHEMA: JsonSchema = {
   type: 'object',
   properties: {
     complete: { type: 'boolean' },

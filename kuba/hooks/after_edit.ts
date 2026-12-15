@@ -10,8 +10,9 @@ import { Workspace } from '../core/workspace.ts';
 
 runHook((input) => {
   const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+  if (!target) return 0;
   const cwd = input.cwd ?? process.cwd();
-  const workspace = target ? Workspace.at(cwd) : null;
+  const workspace = Workspace.at(cwd);
   if (!workspace) return 0;
   const absolute = path.resolve(cwd, target);
   const file = toRepoPath(workspace.root, absolute);

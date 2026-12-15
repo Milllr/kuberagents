@@ -25,22 +25,32 @@ const CONFIG_READS = /^(?:--get|--get-all|--get-regexp|--list|-l|get|list)$/;
 const MAX_DEPTH = 4;
 const RULES = ' (team git rules in AGENTS.md)';
 
-const BASH = { escape: '\\', doubleQuoteEscapes: '$`"\\\n', substitution: /\$\(([^()]*)\)|`([^`]*)`/, subshells: true };
-const POWERSHELL = { escape: '`', doubleQuoteEscapes: null, substitution: /\$\(([^()]*)\)/, blockComments: true };
-const CMD = { escape: '^', doubleQuoteEscapes: '', substitution: /(?!)/, noComments: true };
+type Dialect = { escape: string; doubleQuoteEscapes: string | null; substitution: RegExp; subshells?: boolean; blockComments?: boolean; noComments?: boolean };
 
-function commandWord(words) {
+type Segment = { words: string[] } | { scope: '(' | ')' };
+
+type GitInvocation = { environment: string[]; globals: string[]; subcommand: string | undefined; args: string[] };
+
+type Target = { protectedNames: () => Set<string>; onProtectedBranch: () => boolean };
+
+type Place = { cwd: string; target: (directory: string) => Target };
+
+const BASH: Dialect = { escape: '\\', doubleQuoteEscapes: '$`"\\\n', substitution: /\$\(([^()]*)\)|`([^`]*)`/, subshells: true };
+const POWERSHELL: Dialect = { escape: '`', doubleQuoteEscapes: null, substitution: /\$\(([^()]*)\)/, blockComments: true };
+const CMD: Dialect = { escape: '^', doubleQuoteEscapes: '', substitution: /(?!)/, noComments: true };
+
+function commandWord(words: readonly string[]): string | undefined {
   return words.find((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) && !COMMAND_PREFIXES.has(word) && !word.startsWith('-'));
 }
 
-function feedsShell(line) {
+function feedsShell(line: string): boolean {
   const pieces = line.replace(HEREDOC, ' ').split(/\$\(|`/);
-  return pieces.some((piece) => segments(piece, BASH).some((segment) => segment.words && SHELL.test(commandWord(segment.words) ?? '')));
+  return pieces.some((piece) => segments(piece, BASH).some((segment) => 'words' in segment && SHELL.test(commandWord(segment.words) ?? '')));
 }
 
-function withoutHeredocBodies(command) {
-  const kept = [];
-  let body = null;
+function withoutHeredocBodies(command: string): string {
+  const kept: string[] = [];
+  let body: { terminator: string; expands: boolean; runs: boolean } | null = null;
   for (const line of command.split('\n')) {
     if (body) {
       if (line.trim() === body.terminator) body = null;
@@ -50,27 +60,27 @@ function withoutHeredocBodies(command) {
     }
     const opener = HEREDOC.exec(line);
     kept.push(opener ? line.replace(HEREDOC, ' ') : line);
-    body = opener ? { terminator: opener[2], expands: !opener[1], runs: feedsShell(line) } : null;
+    body = opener ? { terminator: opener[2] ?? '', expands: !opener[1], runs: feedsShell(line) } : null;
   }
   return kept.join('\n');
 }
 
-function substitutions(command, dialect) {
-  const inner = [];
+function substitutions(command: string, dialect: Dialect): { rest: string; inner: string[] } {
+  const inner: string[] = [];
   let rest = command;
   for (let match = dialect.substitution.exec(rest); match; match = dialect.substitution.exec(rest)) {
-    inner.push(match[1] ?? match[2]);
+    inner.push(match[1] ?? match[2] ?? '');
     rest = `${rest.slice(0, match.index)}${UNKNOWN_TEXT}${rest.slice(match.index + match[0].length)}`;
   }
   return { rest, inner };
 }
 
-function segments(command, dialect) {
-  const found = [];
-  let words = [];
+function segments(command: string, dialect: Dialect): Segment[] {
+  const found: Segment[] = [];
+  let words: string[] = [];
   let word = '';
   let inWord = false;
-  let quote = null;
+  let quote: string | null = null;
   const endWord = () => {
     if (inWord) words.push(word);
     word = '';
@@ -82,7 +92,7 @@ function segments(command, dialect) {
     words = [];
   };
   for (let index = 0; index < command.length; index++) {
-    const character = command[index];
+    const character = command[index] ?? '';
     const next = command[index + 1];
     if (quote === "'") {
       if (character === "'") quote = null;
@@ -90,13 +100,14 @@ function segments(command, dialect) {
     } else if (quote === '"') {
       const escapes = character === dialect.escape && next !== undefined && (dialect.doubleQuoteEscapes === null || dialect.doubleQuoteEscapes.includes(next));
       if (character === '"') quote = null;
-      else if (escapes) word += next === '\n' ? '' : command[index + 1];
+      else if (escapes) word += next === '\n' ? '' : next;
       else word += character;
       if (escapes) index += 1;
     } else if (character === dialect.escape && (next === '\n' || (next === '\r' && command[index + 2] === '\n'))) {
       index += next === '\n' ? 1 : 2;
     } else if (character === dialect.escape && next !== undefined) {
-      word += command[++index];
+      word += next;
+      index += 1;
       inWord = true;
     } else if (character === "'" || character === '"') {
       quote = character;
@@ -126,8 +137,8 @@ function segments(command, dialect) {
   return found;
 }
 
-function nestedCommands(words, dialect) {
-  const nested = [];
+function nestedCommands(words: readonly string[], dialect: Dialect): { command: string; dialect: Dialect }[] {
+  const nested: { command: string; dialect: Dialect }[] = [];
   for (const [index, word] of words.entries()) {
     if (word === 'eval') nested.push({ command: words.slice(index + 1).join(' '), dialect });
     if (/^(?:iex|Invoke-Expression)$/i.test(word)) nested.push({ command: words.slice(index + 1).join(' '), dialect: POWERSHELL });
@@ -141,47 +152,47 @@ function nestedCommands(words, dialect) {
   return nested;
 }
 
-function invocationAt(words, program) {
+function invocationAt(words: readonly string[], program: string): number {
   return words.findIndex((word) => new RegExp(`(^|[\\\\/])${program}(\\.exe)?$`, 'i').test(word));
 }
 
-function invocation(words, program) {
+function invocation(words: readonly string[], program: string): string[] | null {
   const at = invocationAt(words, program);
   return at === -1 ? null : words.slice(at + 1);
 }
 
-function gitCommand(words) {
+function gitCommand(words: readonly string[]): GitInvocation | null {
   const at = invocationAt(words, 'git');
   if (at === -1) return null;
   const rest = words.slice(at + 1);
-  const globals = [];
+  const globals: string[] = [];
   let index = 0;
-  while (index < rest.length && rest[index].startsWith('-')) {
-    const takesValue = OPTIONS_WITH_VALUE.has(rest[index]);
-    globals.push(rest[index], ...(takesValue ? [rest[index + 1]] : []));
+  for (let option = rest[index]; option?.startsWith('-'); option = rest[index]) {
+    const takesValue = OPTIONS_WITH_VALUE.has(option);
+    globals.push(option, ...(takesValue ? [rest[index + 1] ?? ''] : []));
     index += takesValue ? 2 : 1;
   }
   return { environment: words.slice(0, at), globals, subcommand: rest[index], args: rest.slice(index + 1) };
 }
 
-function optionMatches(arg, option) {
+function optionMatches(arg: string, option: string): boolean {
   if (!option.startsWith('--')) return arg === option;
-  const name = arg.split('=')[0];
+  const name = arg.split('=')[0] ?? '';
   const shortest = Math.min(option.startsWith('--no-') ? 6 : 4, option.length);
   return name.length >= shortest && option.startsWith(name);
 }
 
-function hasOption(args, ...options) {
+function hasOption(args: readonly string[], ...options: string[]): boolean {
   return args.some((arg) => options.some((option) => optionMatches(arg, option)));
 }
 
-function escapeRegExp(text) {
+function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function commitSkipsHooks(args) {
+function commitSkipsHooks(args: readonly string[]): boolean {
   for (let index = 0; index < args.length; index++) {
-    const cluster = /^-([A-Za-z]+)$/.exec(args[index])?.[1];
+    const cluster = /^-([A-Za-z]+)$/.exec(args[index] ?? '')?.[1];
     if (!cluster) continue;
     for (const [position, letter] of [...cluster].entries()) {
       if (letter === 'n') return true;
@@ -195,7 +206,7 @@ function commitSkipsHooks(args) {
   return false;
 }
 
-function pushRuling(args, target) {
+function pushRuling(args: readonly string[], target: Target): string | null {
   if (hasOption(args, ...PUSH_EVERYTHING)) return 'Pushing every branch, or pruning remote branches, is not allowed. Push one branch at a time: git push -u origin HEAD';
   const forced = hasOption(args, '--force', '--delete') || args.some((arg) => FORCE_CLUSTER.test(arg) || /^[+:]/.test(arg));
   if (forced) return 'Force pushes and remote deletes are not allowed. After a rebase use git push --force-with-lease on your own branch';
@@ -206,8 +217,8 @@ function pushRuling(args, target) {
   return null;
 }
 
-function discardsWork(subcommand, args) {
-  const has = (...options) => hasOption(args, ...options);
+function discardsWork(subcommand: string | undefined, args: readonly string[]): boolean {
+  const has = (...options: string[]) => hasOption(args, ...options);
   const everything = args.some((arg) => EVERYTHING.has(arg));
   switch (subcommand) {
     case 'checkout':
@@ -217,31 +228,31 @@ function discardsWork(subcommand, args) {
     case 'switch':
       return has('-f', '--force', '--discard-changes');
     case 'stash':
-      return ['drop', 'clear'].includes(args[0]);
+      return ['drop', 'clear'].includes(args[0] ?? '');
     default:
       return false;
   }
 }
 
-function setsHooksPath(args) {
+function setsHooksPath(args: readonly string[]): boolean {
   const key = args.findIndex((arg) => /^core\.hookspath$/i.test(arg));
   if (key === -1 || args.some((arg) => CONFIG_READS.test(arg))) return false;
   return key < args.length - 1 || args.some((arg) => /^(?:--unset|--unset-all|--replace-all|--add|set|unset)$/.test(arg));
 }
 
-function ghRuling(gh) {
+function ghRuling(gh: readonly string[]): string | null {
   if (gh[0] === 'pr' && gh[1] === 'merge' && gh.includes('--admin')) return 'gh pr merge --admin bypasses the merge queue and CI. Use gh pr merge --auto --squash';
   if (gh[0] === 'api' && gh.some((arg) => /\/pulls\/\d+\/merge\b|\/merges\b|mergePullRequest/.test(arg))) return 'Merging through the API skips the merge queue. Use gh pr merge --auto --squash';
   if (gh[0] === 'repo' && gh[1] === 'delete') return 'Deleting repositories is not allowed';
   return null;
 }
 
-function removesTaskWorktree(words) {
+function removesTaskWorktree(words: readonly string[]): boolean {
   const at = words.findIndex((word, index) => KUBA.test(word) && NODE.test(words[index - 1] ?? ''));
   return at !== -1 && words[at + 1] === 'done';
 }
 
-function ruling(words, target) {
+function ruling(words: readonly string[], target: Target): string | null {
   if (removesTaskWorktree(words)) return 'Worktrees are removed by humans with node kuba done';
   const gh = invocation(words, 'gh');
   const ghReason = gh ? ghRuling(gh) : null;
@@ -249,7 +260,7 @@ function ruling(words, target) {
   const git = gitCommand(words);
   if (!git) return null;
   const { environment, globals, subcommand, args } = git;
-  const has = (...options) => hasOption(args, ...options);
+  const has = (...options: string[]) => hasOption(args, ...options);
   if (has('--no-verify')) return 'Skipping hooks with --no-verify is not allowed';
   if (environment.some((word) => HOOK_SKIPPING_ENV.test(word))) return 'Turning hooks off for a git command is not allowed';
   if (globals.some((option) => /core\.hookspath/i.test(option))) return 'Overriding git hooks is not allowed';
@@ -269,7 +280,7 @@ function ruling(words, target) {
     case 'rebase':
       return has('-i', '--interactive') ? 'Interactive rebase is not supported here. Use git rebase origin/<default branch>' : null;
     case 'worktree':
-      return ['remove', 'prune'].includes(args[0]) ? 'Worktrees are removed by humans with node kuba done' : null;
+      return ['remove', 'prune'].includes(args[0] ?? '') ? 'Worktrees are removed by humans with node kuba done' : null;
     case 'branch':
       return has('-d', '-D', '--delete') ? 'Branches are deleted by humans with node kuba done' : null;
     case 'filter-branch':
@@ -280,13 +291,13 @@ function ruling(words, target) {
   }
 }
 
-function knownDirectory(from, target) {
+function knownDirectory(from: string, target: string | undefined): string | null {
   if (!target || /[$`*?]/.test(target)) return null;
   const expanded = target === '~' || target.startsWith('~/') ? path.join(os.homedir(), target.slice(1)) : target;
   return path.resolve(from, expanded);
 }
 
-function targetDirectory(words, cwd) {
+function targetDirectory(words: readonly string[], cwd: string): string {
   const git = gitCommand(words);
   let directory = cwd;
   for (let index = 0; git && index < git.globals.length; index++) {
@@ -296,38 +307,39 @@ function targetDirectory(words, cwd) {
   return directory;
 }
 
-function targets() {
-  const known = new Map();
+function targets(): (directory: string) => Target {
+  const known = new Map<string, Target>();
   return (directory) => {
-    if (!known.has(directory)) {
-      const workspace = Workspace.at(directory);
-      let names = null;
-      const protectedNames = () => {
-        names ??= new Set(['main', 'master', ...(workspace ? [defaultBranch(workspace.root)] : [])]);
-        return names;
-      };
-      known.set(directory, { protectedNames, onProtectedBranch: () => Boolean(workspace) && protectedNames().has(workspace.branch) });
-    }
-    return known.get(directory);
+    const cached = known.get(directory);
+    if (cached) return cached;
+    const workspace = Workspace.at(directory);
+    let names: Set<string> | null = null;
+    const protectedNames = () => {
+      names ??= new Set(['main', 'master', ...(workspace ? [defaultBranch(workspace.root)] : [])]);
+      return names;
+    };
+    const target = { protectedNames, onProtectedBranch: () => workspace !== null && protectedNames().has(workspace.branch) };
+    known.set(directory, target);
+    return target;
   };
 }
 
-function rulingFor(command, dialect, place, depth = 0) {
+function rulingFor(command: string, dialect: Dialect, place: Place, depth = 0): string | null {
   if (depth > MAX_DEPTH || !/\b(git|gh|kuba)\b/i.test(command)) return null;
   const { rest, inner } = substitutions(dialect === BASH ? withoutHeredocBodies(command) : command, dialect);
   for (const nested of inner) {
     const reason = rulingFor(nested, dialect, { ...place }, depth + 1);
     if (reason) return reason;
   }
-  const outer = [];
+  const outer: string[] = [];
   for (const segment of segments(rest, dialect)) {
-    if (segment.scope) {
+    if ('scope' in segment) {
       if (dialect.subshells && segment.scope === '(') outer.push(place.cwd);
       if (dialect.subshells && segment.scope === ')') place.cwd = outer.pop() ?? place.cwd;
       continue;
     }
     const { words } = segment;
-    if (DIRECTORY_CHANGES.has(words[0])) {
+    if (DIRECTORY_CHANGES.has(words[0] ?? '')) {
       place.cwd = knownDirectory(place.cwd, words[1]) ?? place.cwd;
       continue;
     }

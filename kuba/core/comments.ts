@@ -5,11 +5,45 @@ const REGEX_AFTER_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of',
 const RUBY_REGEX_WORDS = new Set(['if', 'elsif', 'unless', 'while', 'until', 'when', 'and', 'or', 'not', 'return', 'puts', 'then', 'in']);
 const WORD_START = /[\s;&|]/;
 
-const C_FAMILY = { line: ['//'], block: [['/*', '*/']], quotes: ['"'], chars: true };
+type Heredoc = 'shell' | 'ruby' | 'php';
+
+type Syntax = {
+  line?: string[];
+  lineAfter?: RegExp;
+  jsxText?: boolean;
+  block?: [open: string, close: string][];
+  quotes?: string[];
+  rawQuotes?: string[];
+  templates?: boolean;
+  regex?: boolean;
+  regexWords?: Set<string>;
+  chars?: boolean;
+  multiline?: string[];
+  verbatim?: boolean;
+  nested?: boolean;
+  cppRaw?: boolean;
+  rustRaw?: boolean;
+  rawBackticks?: boolean;
+  spanLines?: boolean;
+  attributes?: boolean;
+  heredoc?: Heredoc;
+  escape?: string | null;
+  escapeOutside?: string;
+  doubled?: boolean;
+  wordStart?: boolean;
+  beginEnd?: boolean;
+  hereStrings?: boolean;
+  prefixes?: boolean;
+  longBrackets?: boolean;
+};
+
+export type Comment = { start: number; end: number; text: string };
+
+const C_FAMILY: Syntax = { line: ['//'], block: [['/*', '*/']], quotes: ['"'], chars: true };
 const PHP_REGION = /<\?(?:php\b|=)?([\s\S]*?)(?:\?>|$(?![\s\S]))/g;
 const GENERATED_MARKER = /^(?:\/\/|\/\*|\*|#|--|<!--|;).*(?:@generated\b|\bDO NOT EDIT\b)/;
 
-const SYNTAX = {
+const SYNTAX: Record<string, Syntax> = {
   js: { line: ['//'], lineAfter: /[^:]/, jsxText: true, block: [['/*', '*/']], quotes: ['"', "'"], templates: true, regex: true },
   c: { ...C_FAMILY, cppRaw: true },
   java: { ...C_FAMILY, multiline: ['"""'] },
@@ -33,7 +67,7 @@ const SYNTAX = {
   r: { line: ['#'], quotes: ['"', "'"], spanLines: true },
 };
 
-const EXTENSIONS = {
+const EXTENSIONS: Record<string, string[]> = {
   js: ['js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'mts', 'cts'],
   c: ['c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'm', 'mm', 'sol', 'proto'],
   java: ['java'],
@@ -58,9 +92,9 @@ const EXTENSIONS = {
   markup: ['vue', 'svelte', 'astro'],
 };
 
-const LANGUAGE_BY_EXTENSION = new Map(Object.entries(EXTENSIONS).flatMap(([language, extensions]) => extensions.map((extension) => [extension, language])));
+const LANGUAGE_BY_EXTENSION = new Map(Object.entries(EXTENSIONS).flatMap(([language, extensions]) => extensions.map((extension) => [extension, language] as const)));
 
-const HEREDOC = {
+const HEREDOC: Record<Heredoc, RegExp> = {
   shell: /<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/y,
   ruby: /<<([-~]?)(['"]?)([A-Z_][A-Z0-9_]*)\2/y,
   php: /<<<()\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/y,
@@ -102,7 +136,7 @@ const DIRECTIVES = [
   /Code generated .* DO NOT EDIT\.$/,
 ];
 
-const INTERPRETERS = [
+const INTERPRETERS: [program: RegExp, language: string][] = [
   [/^(?:ba|z|da|k|)sh$/, 'shell'],
   [/^python[\d.]*$/, 'python'],
   [/^(?:node|deno|bun|tsx|ts-node)$/, 'js'],
@@ -114,61 +148,61 @@ const INTERPRETERS = [
   [/^php$/, 'php'],
 ];
 
-function languageOfShebang(source) {
+function languageOfShebang(source: string): string | null {
   const line = /^#!\s*(\S+)(?:\s+(?:-\S+\s+)*(\S+))?/.exec(source)?.slice(1) ?? [];
   const program = line[0]?.split('/').pop() === 'env' ? line[1] : line[0]?.split('/').pop();
   return INTERPRETERS.find(([pattern]) => program && pattern.test(program))?.[1] ?? null;
 }
 
-export function languageOf(file, source = '') {
+export function languageOf(file: string, source = ''): string | null {
   const extension = /(?:^|[\\/])[^\\/]*\.([^./\\]+)$/.exec(file)?.[1]?.toLowerCase();
   if (extension) return LANGUAGE_BY_EXTENSION.get(extension) ?? null;
   return languageOfShebang(source);
 }
 
-export function isDirective(text) {
+export function isDirective(text: string): boolean {
   return DIRECTIVES.some((pattern) => pattern.test(text));
 }
 
-export function isGenerated(source) {
+export function isGenerated(source: string): boolean {
   return source.split('\n', 10).some((line) => GENERATED_MARKER.test(line.trim()));
 }
 
-function lineLocator(source) {
+function lineLocator(source: string): (offset: number) => number {
   const starts = [0];
   for (let index = 0; index < source.length; index++) if (source[index] === '\n') starts.push(index + 1);
-  return (offset) => {
+  return (offset: number) => {
     let low = 0;
     let high = starts.length - 1;
     while (low < high) {
       const middle = (low + high + 1) >> 1;
-      if (starts[middle] <= offset) low = middle;
+      if ((starts[middle] ?? 0) <= offset) low = middle;
       else high = middle - 1;
     }
     return low + 1;
   };
 }
 
-function scanCode(source, syntax) {
+function scanCode(source: string, syntax: Syntax): Comment[] {
   const lineAt = lineLocator(source);
-  const comments = [];
-  const templateDepths = [];
-  const pendingHeredocs = [];
+  const comments: Comment[] = [];
+  const templateDepths: number[] = [];
+  const pendingHeredocs: { terminator: string; indented: boolean }[] = [];
   const length = source.length;
   let index = 0;
   let previous = '';
   let previousWord = '';
 
-  const at = (text) => source.startsWith(text, index);
-  const lineEnd = (from) => {
+  const at = (text: string) => source.startsWith(text, index);
+  const lineEnd = (from: number) => {
     const found = source.indexOf('\n', from);
     return found === -1 ? length : found;
   };
-  const record = (from, to) => {
-    comments.push({ start: lineAt(from), end: lineAt(Math.max(from, to - 1)), text: source.slice(from, to).split('\n')[0].trim() });
+  const record = (from: number, to: number) => {
+    comments.push({ start: lineAt(from), end: lineAt(Math.max(from, to - 1)), text: (source.slice(from, to).split('\n')[0] ?? '').trim() });
   };
 
-  const skipDelimited = (open, close, { escape = '\\', doubled = false, spanLines = true } = {}) => {
+  const skipDelimited = (open: string, close: string, { escape = '\\', doubled = false, spanLines = true }: { escape?: string | null; doubled?: boolean; spanLines?: boolean } = {}) => {
     index += open.length;
     while (index < length) {
       if (escape && source[index] === escape) {
@@ -220,10 +254,10 @@ function scanCode(source, syntax) {
       else if (!inClass && character === '[') inClass = true;
       else if (!inClass && character === '/') break;
     }
-    while (index < length && /[a-z]/i.test(source[index])) index += 1;
+    while (index < length && /[a-z]/i.test(source[index] ?? '')) index += 1;
   };
 
-  const closesHeredoc = (line, terminator) => {
+  const closesHeredoc = (line: string, terminator: string) => {
     if (line === terminator) return true;
     return syntax.heredoc === 'php' && line.startsWith(terminator) && !IDENTIFIER.test(line[terminator.length] ?? '');
   };
@@ -239,7 +273,7 @@ function scanCode(source, syntax) {
     }
   };
 
-  const blockEnd = (open, close) => {
+  const blockEnd = (open: string, close: string) => {
     if (!syntax.nested) {
       const found = source.indexOf(close, index + open.length);
       return found === -1 ? length : found + close.length;
@@ -261,12 +295,12 @@ function scanCode(source, syntax) {
     return length;
   };
 
-  const lineCommentStartsHere = (opener) => {
+  const lineCommentStartsHere = (opener: string) => {
     if (!at(opener)) return false;
     if (opener === '#' && syntax.attributes && at('#[')) return false;
-    if (syntax.lineAfter && index > 0 && !syntax.lineAfter.test(source[index - 1])) return false;
+    if (syntax.lineAfter && index > 0 && !syntax.lineAfter.test(source[index - 1] ?? '')) return false;
     if (syntax.jsxText && source[index - 1] === '>' && JSX_TAG_BEFORE.test(source.slice(source.lastIndexOf('\n', index - 1) + 1, index))) return false;
-    if (syntax.wordStart && index > 0 && !WORD_START.test(source[index - 1])) return false;
+    if (syntax.wordStart && index > 0 && !WORD_START.test(source[index - 1] ?? '')) return false;
     return true;
   };
 
@@ -274,7 +308,7 @@ function scanCode(source, syntax) {
   const regexAllowed = () => previous === '' || REGEX_AFTER_CHARACTERS.includes(previous) || (previous === 'word' && regexWords.has(previousWord));
 
   while (index < length) {
-    const character = source[index];
+    const character = source[index] ?? '';
     if (character === '\n') {
       index += 1;
       if (pendingHeredocs.length) skipHeredocBodies();
@@ -313,7 +347,7 @@ function scanCode(source, syntax) {
       const stringMatch = longString.exec(source);
       if (stringMatch) {
         const found = source.indexOf(`]${stringMatch[1]}]`, longString.lastIndex);
-        index = found === -1 ? length : found + stringMatch[1].length + 2;
+        index = found === -1 ? length : found + (stringMatch[1] ?? '').length + 2;
         previous = 'word';
         continue;
       }
@@ -337,7 +371,7 @@ function scanCode(source, syntax) {
       pattern.lastIndex = index;
       const match = syntax.heredoc === 'shell' && at('<<<') ? null : pattern.exec(source);
       if (match) {
-        pendingHeredocs.push({ terminator: match[3], indented: syntax.heredoc === 'php' || match[1] !== '' });
+        pendingHeredocs.push({ terminator: match[3] ?? '', indented: syntax.heredoc === 'php' || match[1] !== '' });
         index = pattern.lastIndex;
         previous = 'word';
         continue;
@@ -387,7 +421,7 @@ function scanCode(source, syntax) {
       const match = prefixed.exec(source);
       if (match) {
         index = prefixed.lastIndex;
-        const quote = (syntax.multiline ?? []).find(at) ?? source[index];
+        const quote = (syntax.multiline ?? []).find(at) ?? source[index] ?? '';
         skipDelimited(quote, quote, { spanLines: quote.length === 3 });
         previous = 'word';
         continue;
@@ -429,7 +463,7 @@ function scanCode(source, syntax) {
       previous = 'word';
       continue;
     }
-    if (syntax.templates && character === '{' && templateDepths.length) templateDepths[templateDepths.length - 1] += 1;
+    if (syntax.templates && character === '{' && templateDepths.length) templateDepths.push((templateDepths.pop() ?? 0) + 1);
     if (syntax.templates && character === '}' && templateDepths.length) {
       if (templateDepths.at(-1) === 0) {
         templateDepths.pop();
@@ -438,11 +472,11 @@ function scanCode(source, syntax) {
         previous = 'word';
         continue;
       }
-      templateDepths[templateDepths.length - 1] -= 1;
+      templateDepths.push((templateDepths.pop() ?? 0) - 1);
     }
     if (IDENTIFIER.test(character)) {
       const start = index;
-      while (index < length && IDENTIFIER.test(source[index])) index += 1;
+      while (index < length && IDENTIFIER.test(source[index] ?? '')) index += 1;
       previousWord = previous === '.' ? '' : source.slice(start, index);
       previous = 'word';
       continue;
@@ -453,49 +487,51 @@ function scanCode(source, syntax) {
   return comments;
 }
 
-function blank(text) {
+function blank(text: string): string {
   return text.replace(/[^\n]/g, ' ');
 }
 
-function scanMarkup(source) {
-  const comments = [];
+function scanMarkup(source: string): Comment[] {
+  const comments: Comment[] = [];
   let masked = source;
   const embedded = /<(script|style)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi;
   for (const match of source.matchAll(embedded)) {
     const contentStart = match.index + match[0].indexOf('>') + 1;
-    const content = match[3];
-    const language = match[1].toLowerCase() === 'style' ? (/lang=["'](scss|less)["']/.test(match[2]) ? 'scss' : 'css') : 'js';
+    const content = match[3] ?? '';
+    const language = match[1]?.toLowerCase() === 'style' ? (/lang=["'](scss|less)["']/.test(match[2] ?? '') ? 'scss' : 'css') : 'js';
     const offset = source.slice(0, contentStart).split('\n').length - 1;
-    for (const comment of scanCode(content, SYNTAX[language])) comments.push({ ...comment, start: comment.start + offset, end: comment.end + offset });
+    for (const comment of scanCode(content, SYNTAX[language] ?? {})) comments.push({ ...comment, start: comment.start + offset, end: comment.end + offset });
     masked = masked.slice(0, contentStart) + blank(content) + masked.slice(contentStart + content.length);
   }
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source);
   if (frontmatter) {
-    for (const comment of scanCode(frontmatter[1], SYNTAX.js)) comments.push({ ...comment, start: comment.start + 1, end: comment.end + 1 });
+    for (const comment of scanCode(frontmatter[1] ?? '', SYNTAX.js ?? {})) comments.push({ ...comment, start: comment.start + 1, end: comment.end + 1 });
     masked = blank(frontmatter[0]) + masked.slice(frontmatter[0].length);
   }
   comments.push(...htmlComments(masked));
   return comments.sort((a, b) => a.start - b.start);
 }
 
-function htmlComments(masked) {
+function htmlComments(masked: string): Comment[] {
   const lineAt = lineLocator(masked);
-  return [...masked.matchAll(/<!--[\s\S]*?(?:-->|$)/g)].map((match) => ({ start: lineAt(match.index), end: lineAt(match.index + match[0].length - 1), text: match[0].split('\n')[0].trim() }));
+  return [...masked.matchAll(/<!--[\s\S]*?(?:-->|$)/g)].map((match) => ({ start: lineAt(match.index), end: lineAt(match.index + match[0].length - 1), text: (match[0].split('\n')[0] ?? '').trim() }));
 }
 
-function scanPhp(source) {
+function scanPhp(source: string): Comment[] {
   let code = blank(source);
   let markup = source;
   for (const match of source.matchAll(PHP_REGION)) {
-    const contentStart = match.index + match[0].length - match[1].length - (match[0].endsWith('?>') ? 2 : 0);
-    code = code.slice(0, contentStart) + match[1] + code.slice(contentStart + match[1].length);
+    const inner = match[1] ?? '';
+    const contentStart = match.index + match[0].length - inner.length - (match[0].endsWith('?>') ? 2 : 0);
+    code = code.slice(0, contentStart) + inner + code.slice(contentStart + inner.length);
     markup = markup.slice(0, match.index) + blank(match[0]) + markup.slice(match.index + match[0].length);
   }
-  return [...scanCode(code, SYNTAX.php), ...htmlComments(markup)].sort((a, b) => a.start - b.start);
+  return [...scanCode(code, SYNTAX.php ?? {}), ...htmlComments(markup)].sort((a, b) => a.start - b.start);
 }
 
-export function findComments(source, language) {
+export function findComments(source: string, language: string | null): Comment[] {
   if (language === 'markup') return scanMarkup(source);
   if (language === 'php') return scanPhp(source);
-  return SYNTAX[language] ? scanCode(source, SYNTAX[language]) : [];
+  const syntax = language && Object.hasOwn(SYNTAX, language) ? SYNTAX[language] : undefined;
+  return syntax ? scanCode(source, syntax) : [];
 }

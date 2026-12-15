@@ -1,4 +1,5 @@
 #!/bin/sh
+command -v node >/dev/null 2>&1 || exit 0
 updates="$(cat)"
 printf '%s\n' "$updates" | node "$(dirname "$0")/../hw.mjs" githook pre-push || exit $?
 own="$(git rev-parse --git-common-dir)/hooks/pre-push"

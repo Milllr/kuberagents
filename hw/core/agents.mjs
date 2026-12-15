@@ -10,6 +10,7 @@ export const SCHEMA_FILE = '.hw/verdict-schema.json';
 export const READ_PROMPT_FILE = `Read the file ${PROMPT_FILE} in this folder and do exactly what it says.`;
 const AMP_SETTINGS_FILE = '.hw/amp-settings.json';
 const AIDER_HISTORY = '.hw/aider-chat.md';
+const AIDER_REVIEW_HISTORY = '.hw/aider-review.md';
 const AIDER_INPUT = '.hw/aider-input.txt';
 const TAIL_LINES = 25;
 
@@ -201,11 +202,9 @@ const BUILT_IN = {
     args({ model, resume, mode, schemaFile, gitDir }) {
       const shape = schemaFile ? ['--output-schema', schemaFile] : [];
       const network = ['-c', 'sandbox_workspace_write.network_access=true'];
-      const bypass = mode === 'bypassPermissions' ? ['--dangerously-bypass-approvals-and-sandbox'] : [];
-      if (resume) return ['exec', 'resume', resume, '--json', '--skip-git-repo-check', ...bypass, ...network, ...modelArgs('-m', model), ...shape, '-'];
       const sandbox = mode === 'auto' ? ['--approve-for-me'] : ['--sandbox', 'workspace-write'];
-      const access = bypass.length ? bypass : [...sandbox, ...(gitDir ? ['--add-dir', gitDir] : [])];
-      return ['exec', '--json', '--skip-git-repo-check', ...access, ...network, ...modelArgs('-m', model), ...shape, '-'];
+      const access = mode === 'bypassPermissions' ? ['--dangerously-bypass-approvals-and-sandbox'] : [...sandbox, ...(gitDir ? ['--add-dir', gitDir] : [])];
+      return ['exec', ...access, ...network, ...(resume ? ['resume', resume] : []), '--json', '--skip-git-repo-check', ...modelArgs('-m', model), ...shape, '-'];
     },
     interactive: ({ prompt, worktree }) => ({ cwd: worktree, args: [prompt] }),
   },
@@ -280,7 +279,7 @@ const BUILT_IN = {
     install: 'npm install -g @sourcegraph/amp',
     prompt: 'stdin',
     sessions: 'reported',
-    args: ({ model, resume, cwd }) => [...(resume ? ['threads', 'continue', resume] : []), '-x', '--stream-json', '--settings-file', ampSettings(cwd), ...modelArgs('--model', model)],
+    args: ({ model, resume, cwd }) => [...(resume ? ['threads', 'continue', resume] : []), '-x', '--stream-json', '--no-archive-after-execute', '--settings-file', ampSettings(cwd), ...modelArgs('--model', model)],
     interactive: ({ worktree }) => ({ cwd: worktree, args: [] }),
   },
   droid: {
@@ -311,10 +310,12 @@ const BUILT_IN = {
     install: 'python -m pip install aider-install, then run aider-install',
     prompt: 'file',
     sessions: 'own',
-    args: ({ model, resume }) => [
+    excludes: ['.aider*'],
+    args: ({ model, resume, readOnly }) => [
       '--message-file', PROMPT_FILE, '--yes-always', '--no-check-update', '--no-show-model-warnings', '--no-pretty', '--no-stream', '--no-gitignore',
       '--git-commit-verify', '--no-attribute-author', '--no-attribute-committer', '--no-attribute-co-authored-by', '--read', 'AGENTS.md',
-      '--chat-history-file', AIDER_HISTORY, '--input-history-file', AIDER_INPUT, ...(resume ? ['--restore-chat-history'] : []), ...modelArgs('--model', model),
+      '--chat-history-file', readOnly ? AIDER_REVIEW_HISTORY : AIDER_HISTORY, '--input-history-file', AIDER_INPUT,
+      ...(resume && !readOnly ? ['--restore-chat-history'] : []), ...modelArgs('--model', model),
     ],
     interactive: ({ worktree }) => ({ cwd: worktree, args: ['--read', 'AGENTS.md', '--git-commit-verify', '--no-attribute-author', '--no-attribute-committer', '--no-attribute-co-authored-by'] }),
   },
@@ -449,7 +450,18 @@ export function strictSchema(node, required = true) {
   return strict;
 }
 
-export function stageRun(agent, { cwd, prompt, schema }) {
+export function keepOutOfGit(agent, gitDir) {
+  if (!agent.excludes?.length || !gitDir) return;
+  const file = path.join(gitDir, 'info', 'exclude');
+  const current = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const missing = agent.excludes.filter((pattern) => !current.split(/\r?\n/).includes(pattern));
+  if (!missing.length) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${current && !current.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
+}
+
+export function stageRun(agent, { cwd, prompt, schema, gitDir }) {
+  keepOutOfGit(agent, gitDir);
   const promptFile = path.join(cwd, PROMPT_FILE);
   fs.mkdirSync(path.dirname(promptFile), { recursive: true });
   fs.writeFileSync(promptFile, prompt);
@@ -470,28 +482,21 @@ export function runArgs(agent, located, options) {
   return [...located.prefix, ...agent.args({ ...options, schema })];
 }
 
+const LAST_WORDS = 3;
+
 export function outcomeOf(agent, log, exit, expectedMode) {
   const parsed = agent.parse(log);
-  const failure = parsed.error ?? tail(log);
   const base = { parsed, sessionId: parsed.sessionId };
+  const finished = exit !== null && exit !== undefined;
   if (agent.checksMode && parsed.mode && expectedMode && parsed.mode !== expectedMode) return { ...base, outcome: 'wrong-mode', detail: parsed.mode };
-  if (agent.output === 'claude' && parsed.done) {
-    if (parsed.ok) return { ...base, outcome: 'success', detail: 'success' };
-    return { ...base, ...classifyFailure(agent, parsed, parsed.error ?? 'error') };
-  }
-  if (exit === null || exit === undefined) {
-    if (parsed.done && parsed.ok) return { ...base, outcome: 'success', detail: 'success' };
-    if (!String(log ?? '').trim()) return { ...base, outcome: 'not-started', detail: 'no output' };
-    if (parsed.code) return { ...base, ...classifyFailure(agent, parsed, failure) };
-    return { ...base, outcome: 'interrupted', detail: 'no result' };
-  }
-  if (exit === 0) {
-    if (agent.output === 'claude') return { ...base, outcome: 'interrupted', detail: 'no result' };
-    if (parsed.done && !parsed.ok) return { ...base, ...classifyFailure(agent, parsed, failure) };
-    return { ...base, outcome: 'success', detail: 'success' };
-  }
-  if (!String(log ?? '').trim()) return { ...base, outcome: 'not-started', detail: `exit ${exit} with no output` };
-  return { ...base, ...classifyFailure(agent, parsed, failure) };
+  if (parsed.done) return parsed.ok ? { ...base, outcome: 'success', detail: 'success' } : { ...base, ...classifyFailure(agent, parsed, parsed.error ?? 'error') };
+  if (parsed.code) return { ...base, ...classifyFailure(agent, parsed, parsed.error ?? parsed.code) };
+  if (parsed.error && finished && exit !== 0) return { ...base, ...classifyFailure(agent, parsed, parsed.error) };
+  if (!String(log ?? '').trim()) return { ...base, outcome: 'not-started', detail: finished ? `exit ${exit} with no output` : 'no output' };
+  if (!finished) return { ...base, outcome: 'interrupted', detail: 'no result' };
+  if (exit === 0) return agent.output === 'claude' ? { ...base, outcome: 'interrupted', detail: 'no result' } : { ...base, outcome: 'success', detail: 'success' };
+  if (agent.output !== 'plain' && parsed.events > 0) return { ...base, outcome: 'interrupted', detail: `exit ${exit} before a result` };
+  return { ...base, ...classifyFailure(agent, parsed, tail(log, LAST_WORDS)) };
 }
 
 function classifyFailure(agent, parsed, text) {
@@ -564,30 +569,13 @@ function withoutNulls(value) {
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== null).map(([key, entry]) => [key, withoutNulls(entry)]));
 }
 
-function* nested(value, depth = 0) {
-  if (depth > 6 || value === null || value === undefined) return;
-  if (typeof value === 'string') {
-    if (value.includes('{')) for (const found of [...answersIn(value)].reverse()) yield* nested(found, depth + 1);
-    return;
+export function verdictFrom(agent, parsed, schema) {
+  if (agent.schema === 'claude') {
+    const structured = withoutNulls(parsed.structured);
+    return structured && fitsSchema(structured, schema) ? structured : null;
   }
-  if (typeof value !== 'object') return;
-  yield value;
-  for (const entry of Object.values(value).reverse()) yield* nested(entry, depth + 1);
-}
-
-function* answersIn(text) {
-  for (const block of fencedBlocks(text)) yield* jsonObjects(block);
-  yield* jsonObjects(text);
-}
-
-export function verdictFrom(parsed, schema, log = '') {
-  const fits = (value) => fitsSchema(withoutNulls(value), schema);
-  if (parsed.structured && fits(parsed.structured)) return withoutNulls(parsed.structured);
-  const final = String(parsed.final ?? '').slice(-200_000);
-  const finalAnswers = [...answersIn(final)].reverse();
-  const logAnswers = jsonObjects(String(log ?? '').replace(ANSI, '').slice(-200_000)).reverse();
-  for (const candidate of [...finalAnswers, ...logAnswers]) {
-    for (const value of nested(candidate)) if (fits(value)) return withoutNulls(value);
-  }
-  return null;
+  const final = String(parsed.final ?? '').replace(ANSI, '').slice(-200_000);
+  const blocks = fencedBlocks(final);
+  const candidates = (blocks.length ? blocks.flatMap((block) => jsonObjects(block)) : jsonObjects(final)).map(withoutNulls).filter((value) => fitsSchema(value, schema));
+  return candidates.length === 1 ? candidates[0] : null;
 }

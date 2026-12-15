@@ -14,7 +14,7 @@ const valueOf = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : 
 const issue = process.env.HW_ISSUE;
 
 const RESUMED = {
-  codex: () => (args[0] === 'exec' && args[1] === 'resume' ? args[2] : undefined),
+  codex: () => (args.includes('resume') ? args[args.indexOf('resume') + 1] : undefined),
   copilot: () => (args.includes('--trust-folder') ? undefined : valueOf('--session-id')),
   opencode: () => valueOf('--session'),
   amp: () => (args[0] === 'threads' && args[1] === 'continue' ? args[2] : undefined),
@@ -117,6 +117,7 @@ function writeWork() {
   if (kind === 'lintfix' && fs.existsSync(source)) fs.writeFileSync(source, `export const value${issue} = 1;\n`);
   git('add', '-A');
   git('commit', '-q', '-m', `feat(${lane}): work (#${issue})\n\nCo-Authored-By: ${agent} <noreply@anthropic.com>`);
+  fs.appendFileSync(path.join(process.cwd(), folderOfLane, `issue_${issue}.txt`), 'late edit left uncommitted\n');
   fs.mkdirSync(path.join(process.cwd(), '.hw'), { recursive: true });
   fs.writeFileSync(path.join(process.cwd(), '.hw', 'pr-body.md'), `Closes #${issue}\n\nDid the work.\n\n\u{1F916} Generated with ${agent}`);
 }
@@ -124,7 +125,21 @@ function writeWork() {
 if (kind === 'review') {
   const firstReview = countFor('review') === 1;
   const verdict = firstReview ? { ready: false, findings: [{ file: 'x', problem: 'missing a test for the empty state' }] } : { ready: true, findings: [] };
-  if (firstReview) fs.writeFileSync(path.join(process.cwd(), 'review-scratch.txt'), 'a reviewer should not leave this behind\n');
+  if (firstReview) {
+    fs.writeFileSync(path.join(process.cwd(), 'review-scratch.txt'), 'a reviewer should not leave this behind\n');
+    const tries = (...gitArgs) => {
+      try {
+        execFileSync('git', gitArgs, { cwd: process.cwd(), stdio: 'ignore' });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    tries('add', 'review-scratch.txt');
+    const committed = tries('commit', '-q', '-m', 'review edit');
+    const pushed = tries('push', '-q', 'origin', 'HEAD');
+    fs.appendFileSync(path.join(folder, 'review-attempts.jsonl'), `${JSON.stringify({ issue, committed, pushed })}\n`);
+  }
   FINISH[format]('reviewed', verdict);
 } else if (kind === 'audit') {
   const audits = earlierCalls().filter((call) => call.kind === 'audit').length;

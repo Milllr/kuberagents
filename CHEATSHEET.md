@@ -20,7 +20,7 @@
 | Situation | Do this |
 | --- | --- |
 | Going to sleep or leaving | `/handoff`, then `node hw release 12` |
-| Out of usage | Nothing; the builder takes over in 5 minutes. Or `node hw release 12` |
+| Out of usage | `node hw release 12`. In Claude Code you can also do nothing: the builder takes over in 5 minutes |
 | Came back after a stall | `node hw keep 12` |
 | Pause the builder | `node hw pause` (finish current work) or `node hw pause --now` |
 | Resume the builder | `node hw resume`; if its laptop restarted, run `node hw build` there again |

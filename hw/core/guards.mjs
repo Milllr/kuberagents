@@ -6,25 +6,51 @@ import { Workspace } from './workspace.mjs';
 export const HOOKS_PATH = 'hw/githooks';
 export const GIT_HOOKS = ['pre-commit', 'commit-msg', 'pre-push'];
 
-const AGENT_WORDS = 'claude|anthropic|codex|openai|copilot|gemini|jules|cursor|cursoragent|aider|devin|droid|qwen|grok|opencode|goose|windsurf|codeium|cline';
-const AGENT_MENTION = new RegExp(`\\b(${AGENT_WORDS})\\b|\\[bot\\]|@ampcode\\.com|@aider\\.chat|@factory\\.ai|noreply@anthropic\\.com|\\bAI\\b`, 'i');
-const CREDIT_TRAILER = /^\s*[A-Za-z-]+-by:/i;
-const SESSION_TRAILER = new RegExp(`^\\s*(${AGENT_WORDS}|amp)[\\w-]*:\\s`, 'i');
-const GENERATED_LINE = /^\s*(\u{1F916}\s*)?generated (with|by|using)\b/iu;
-const AGENT_IDENT = /\[bot\]|\((aider|claude|codex|copilot|gemini|cursor|amp|droid)\)|noreply@anthropic\.com|noreply@openai\.com|@aider\.chat|cursoragent@cursor\.com|amp@ampcode\.com/i;
+const AGENT_NAMES = new Set([
+  'claude', 'claude code', 'anthropic', 'codex', 'openai codex', 'copilot', 'github copilot', 'gemini', 'gemini cli', 'gemini code assist',
+  'jules', 'cursor', 'cursor agent', 'amp', 'aider', 'droid', 'factory droid', 'opencode', 'goose', 'grok', 'grok build', 'qwen', 'qwen code', 'devin',
+]);
+const AGENT_EMAIL = /noreply@anthropic\.com|noreply@openai\.com|@aider\.chat|@ampcode\.com|@cursor\.com|@factory\.ai|copilot@users\.noreply\.github\.com|\[bot\]@users\.noreply\.github\.com/i;
+const AGENT_TOOLS = 'claude code|claude|codex|gemini cli|gemini|github copilot|copilot|cursor|amp|aider|opencode|goose|droid|factory|grok|qwen code|qwen|jules|devin';
+const GENERATED_LINE = new RegExp(`^\\s*(\\u{1F916}\\s*generated\\b|generated (with|by|using) \\[?(${AGENT_TOOLS})\\b)`, 'iu');
+const SESSION_KEY = /^(claude|codex|gemini|copilot|cursor|amp|droid|opencode|goose|grok|qwen|aider)-(session|thread)(-id)?$/i;
+const TRAILER = /^([A-Za-z0-9][A-Za-z0-9-]*):\s+(.*)$/;
+const EM_DASH = '\u2014';
+const EN_DASH = '\u2013';
+const SPACED_DASH = new RegExp(`\\s+[${EN_DASH}${EM_DASH}]\\s+`, 'g');
+const ANY_DASH = new RegExp(`[${EN_DASH}${EM_DASH}]`, 'g');
 
 function guardsOff(cwd) {
   return git(['config', '--get', 'hw.guards'], { cwd }).out.trim().toLowerCase() === 'false';
 }
 
+export function isAgentIdentity(value) {
+  const text = String(value ?? '').trim();
+  const name = text.replace(/\s*<[^>]*>.*$/, '').trim().toLowerCase();
+  return AGENT_NAMES.has(name) || /^aider \(/.test(name) || /\[bot\]$/.test(name) || /\((aider|claude|codex|copilot|gemini|cursor|amp|droid)\)$/.test(name) || AGENT_EMAIL.test(text);
+}
+
+function isAgentTrailer(line) {
+  const match = TRAILER.exec(line.trim());
+  if (!match) return false;
+  const [, key, value] = match;
+  if (SESSION_KEY.test(key)) return true;
+  return /-by$/i.test(key) && isAgentIdentity(value);
+}
+
+function trailerStart(lines) {
+  let end = lines.length;
+  while (end > 0 && !lines[end - 1].trim()) end -= 1;
+  let start = end;
+  while (start > 0 && lines[start - 1].trim()) start -= 1;
+  const block = lines.slice(start, end);
+  return start > 0 && block.length && block.every((line) => TRAILER.test(line.trim())) ? start : end;
+}
+
 export function withoutAttribution(text) {
-  const kept = String(text ?? '')
-    .split('\n')
-    .filter((line) => {
-      if (SESSION_TRAILER.test(line)) return false;
-      if ((CREDIT_TRAILER.test(line) || GENERATED_LINE.test(line)) && (AGENT_MENTION.test(line) || /\u{1F916}/u.test(line))) return false;
-      return true;
-    });
+  const lines = String(text ?? '').split('\n');
+  const trailers = trailerStart(lines);
+  const kept = lines.filter((line, index) => !GENERATED_LINE.test(line) && !(index >= trailers && isAgentTrailer(line)));
   while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
   return kept.length ? `${kept.join('\n')}\n` : '';
 }
@@ -32,13 +58,17 @@ export function withoutAttribution(text) {
 export function withoutDashes(text) {
   return String(text ?? '')
     .split('\n')
-    .map((line) => (line.startsWith('#') ? line : line.replace(/\s+[–—]\s+/g, ', ').replace(/[–—]/g, '-')))
+    .map((line) => (line.startsWith('#') ? line : line.replace(SPACED_DASH, ', ').replace(ANY_DASH, '-')))
     .join('\n');
+}
+
+function merging(cwd) {
+  return git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { cwd }).ok;
 }
 
 export function stagedOutsideLane(workspace) {
   const lane = workspace.lane;
-  if (!lane || lane === 'integrator') return [];
+  if (!lane || lane === 'integrator' || merging(workspace.root)) return [];
   const listed = git(['diff', '--cached', '--name-only', '--no-renames', '-z'], { cwd: workspace.root });
   const files = listed.ok ? listed.out.split('\0').filter(Boolean) : [];
   return files
@@ -50,14 +80,17 @@ function refusal(lines) {
   return { ok: false, message: `${lines.join('\n')}\nThese are the team's git rules (AGENTS.md).` };
 }
 
+const READ_ONLY = () => process.env.HW_READ_ONLY === '1';
+
 export function preCommit(cwd) {
   if (guardsOff(cwd)) return { ok: true };
+  if (READ_ONLY()) return refusal(['This run is a review or an audit, so it reads and reports. It does not commit.']);
   const workspace = Workspace.at(cwd);
   if (!workspace) return { ok: true };
   if (workspace.onDefaultBranch) return refusal(['Never commit on the default branch. Work happens on a lane branch in a task worktree: node hw new <issue number>']);
   for (const ident of ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT']) {
-    const who = git(['var', ident], { cwd }).out;
-    if (AGENT_IDENT.test(who)) return refusal([`This commit would be ${ident === 'GIT_AUTHOR_IDENT' ? 'authored' : 'committed'} as an AI agent (${who.replace(/>.*$/, '>')}). Commits are made as the person whose laptop it is: set user.name and user.email to yours.`]);
+    const who = git(['var', ident], { cwd }).out.replace(/>.*$/, '>');
+    if (isAgentIdentity(who)) return refusal([`This commit would be ${ident === 'GIT_AUTHOR_IDENT' ? 'authored' : 'committed'} as an AI agent (${who}). Commits are made as the person whose laptop it is: set user.name and user.email to yours.`]);
   }
   const outside = stagedOutsideLane(workspace);
   if (outside.length) return refusal([`Lane ${workspace.lane} cannot commit these files:`, ...outside.map(({ file, decision }) => `  ${file}: ${decision.reason}`)]);
@@ -74,6 +107,7 @@ export function commitMessage(cwd, file) {
 
 export function prePush(cwd, updates) {
   if (guardsOff(cwd)) return { ok: true };
+  if (READ_ONLY()) return refusal(['This run is a review or an audit, so it reads and reports. It does not push.']);
   const names = new Set(['main', 'master', defaultBranch(cwd)]);
   for (const line of String(updates ?? '').split('\n')) {
     const [, , remoteRef] = line.trim().split(/\s+/);

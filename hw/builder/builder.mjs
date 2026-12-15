@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { agentProblemsOnThisMachine, chooseAgent, locateAgent, needsVerdictInstructions, newSession, resolveAgent, runArgs, stageRun, verdictFrom } from '../core/agents.mjs';
+import { agentProblemsOnThisMachine, chooseAgent, installHint, locateAgent, needsVerdictInstructions, newSession, resolveAgent, runArgs, stageRun, verdictFrom } from '../core/agents.mjs';
 import { configProblems, loadConfig } from '../core/config.mjs';
 import { EXIT, HwError } from '../core/errors.mjs';
 import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/files.mjs';
-import { baseRef, checkpoint, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout, restoreSnapshot, snapshot } from '../core/git.mjs';
+import { baseRef, checkpoint, commitAll, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout, restoreSnapshot, snapshot } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
 import { installGuards } from '../core/guards.mjs';
 import { claimBeat, sendBeat } from '../core/heartbeat.mjs';
@@ -33,13 +33,17 @@ const OTHER_BUILDER_FRESH_MS = 10 * 60_000;
 const EMPTY_STATE = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0, auditFailures: 0, auditRetryAt: 0 };
 const RETRIES_BEFORE_PEOPLE = 2;
 
+const READ_ONLY_ENV = { HW_READ_ONLY: '1', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'remote.origin.pushurl', GIT_CONFIG_VALUE_0: 'reviews-and-audits-do-not-push' };
+
 const HALT_REASONS = {
+  missing: (agent) => `${agent.name} is not installed on the laptop that runs the builder`,
   limited: (agent) => `${agent.name} reported a usage limit`,
   account: (agent, detail) => `${agent.name} could not use this account (${detail})`,
   'wrong-mode': (agent, detail, mode) => `workers started in ${detail} permission mode instead of ${mode}, so their edits would be refused`,
 };
 
 const HALT_ADVICE = {
+  missing: (agent) => `Install it (${installHint(agent)}) or change builder.agent in hw/config.json, then run node hw resume.`,
   limited: () => 'Use a limit reset or wait for it, then run node hw resume.',
   account: (agent) => `Sign in to ${agent.name} on this machine again (run ${agent.bins[0]}), then run node hw resume.`,
   'wrong-mode': () => 'Auto mode needs a plan and model that support it. Turn it on, or set builder.permissionMode in hw/config.json, then run node hw resume.',
@@ -60,7 +64,6 @@ export class Builder {
     this.stateFile = path.join(this.dir, 'state.json');
     this.state = { ...EMPTY_STATE, ...readJSON(this.stateFile, {}) };
     this.gitDir = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: this.root }).out || path.join(this.root, '.git');
-    this.guards = installGuards(this.root);
     this.loadSettings();
     this.halt = null;
     this.lastBoard = 0;
@@ -105,8 +108,10 @@ export class Builder {
     for (const [id, agent] of [[this.workerId, this.worker], [this.reviewerId, this.reviewer]]) {
       if (!agent) problems.push(`"${id}" is not a known agent. Built in: run node hw agents to list them, or define it under "agents" in hw/config.json.`);
     }
-    for (const agent of new Set([this.worker, this.reviewer].filter(Boolean))) problems.push(...agentProblemsOnThisMachine(agent));
-    if (this.guards.note) log(this.guards.note);
+    const agents = new Map([this.worker, this.reviewer].filter(Boolean).map((agent) => [agent.id, agent]));
+    for (const agent of agents.values()) problems.push(...agentProblemsOnThisMachine(agent));
+    const guards = installGuards(this.root);
+    if (guards.note) log(guards.note);
     if (!this.config.check.trim()) {
       problems.push('hw/config.json has no "check" command. The builder ships only work that passes it, so set it first (CI runs the same command).');
     }
@@ -155,9 +160,12 @@ export class Builder {
     const session = resuming ?? newSession(agent, task.key);
     if (!readOnly && session && agent.sessions === 'own') Object.assign(task, { sessionId: session, agent: agent.id });
     if (!readOnly && !resuming && agent.sessions !== 'own') Object.assign(task, { sessionId: null, agent: agent.id });
-    if (readOnly && task.issue) task.snapshot = snapshot(task.worktree);
+    if (readOnly && task.issue) {
+      commitAll(task.worktree, `chore(${task.lane}): work so far (#${task.issue})`);
+      task.snapshot = snapshot(task.worktree);
+    }
     const full = schema && needsVerdictInstructions(agent) ? `${prompt}\n\n${prompts.answerWith(schema)}` : prompt;
-    const { input, schemaFile } = stageRun(agent, { cwd: task.worktree, prompt: full, schema });
+    const { input, schemaFile } = stageRun(agent, { cwd: task.worktree, prompt: full, schema, gitDir: this.gitDir });
     const args = runArgs(agent, located, { model, resume: resuming, session, mode: settings.permissionMode, readOnly, schema, schemaFile, gitDir: this.gitDir, cwd: task.worktree });
     const logFile = path.join(this.dir, 'logs', `${task.key}-${task.stage}-${Date.now()}.log`);
     const env = {
@@ -166,6 +174,7 @@ export class Builder {
       HW_LANE: task.lane || 'integrator',
       HW_ISSUE: task.issue ? String(task.issue) : '',
       HW_WORKER: 'builder',
+      ...(readOnly ? READ_ONLY_ENV : {}),
     };
     const pid = startWorker(located, { cwd: task.worktree, input, logFile, env, args });
     Object.assign(task, { pid, logFile, runAgent: agent.id, savedAt: Date.now(), startedAt: task.startedAt ?? Date.now() });
@@ -259,7 +268,7 @@ export class Builder {
       task.stage = 'merging';
       return this.save();
     }
-    if (task.stage === 'review') return this.handleVerdict(task, verdictFrom(result.parsed, REVIEW_SCHEMA, result.log));
+    if (task.stage === 'review') return this.handleVerdict(task, verdictFrom(this.agentFor(task), result.parsed, REVIEW_SCHEMA));
     if (task.stage === 'conflict' || task.stage === 'cifix') {
       task.stage = 'ship';
       return this.ship(task);
@@ -511,7 +520,7 @@ export class Builder {
       this.halt = { task: null, agent, outcome: result.outcome, detail: result.detail };
       return 'halt';
     }
-    const report = result.outcome === 'success' ? verdictFrom(result.parsed, AUDIT_SCHEMA, result.log) : null;
+    const report = result.outcome === 'success' ? verdictFrom(agent, result.parsed, AUDIT_SCHEMA) : null;
     if (!report) {
       this.state.auditFailures = (this.state.auditFailures ?? 0) + 1;
       const minutes = BACKOFF_MINUTES[Math.min(this.state.auditFailures - 1, BACKOFF_MINUTES.length - 1)];
@@ -644,6 +653,11 @@ export class Builder {
       this.stopAll();
       this.postBoard(control, `stopped (${CONTROL.stop}). Run node hw resume to continue.`);
       return 'stopped';
+    }
+    const absent = [this.worker, this.reviewer].find((agent) => !locateAgent(agent));
+    if (absent) {
+      this.halt = { task: null, agent: absent, outcome: 'missing', detail: '' };
+      return this.stopForHalt(control);
     }
     this.shepherd();
     const issues = this.github.openIssues();

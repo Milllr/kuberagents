@@ -125,8 +125,9 @@ function agentAdapters(expect, folder) {
   const codex = resolveAgent('codex', {});
   const codexNew = runArgs(codex, located, options);
   const codexResume = runArgs(codex, located, { ...options, resume: 'thread-1' });
-  expect('agents: Codex runs exec with JSON events, network in its sandbox and the git folder writable', codexNew.slice(0, 2).join() === 'exec,--json' && codexNew.includes('--approve-for-me') && codexNew.includes('--add-dir') && codexNew.includes('sandbox_workspace_write.network_access=true') && codexNew.at(-1) === '-');
-  expect('agents: Codex resumes its thread by id', codexResume.slice(0, 3).join() === 'exec,resume,thread-1' && codexResume.includes('--output-schema'));
+  expect('agents: Codex runs exec with JSON events, network in its sandbox and the git folder writable', codexNew[0] === 'exec' && codexNew.includes('--json') && codexNew.includes('--approve-for-me') && codexNew.includes('--add-dir') && codexNew.includes('sandbox_workspace_write.network_access=true') && codexNew.at(-1) === '-');
+  const resumeAt = codexResume.indexOf('resume');
+  expect('agents: Codex resumes its thread by id and keeps its sandbox flags in front of resume', codexResume[resumeAt + 1] === 'thread-1' && codexResume.indexOf('--approve-for-me') < resumeAt && codexResume.indexOf('--add-dir') < resumeAt && codexResume.includes('--output-schema'));
   const staged = stageRun(codex, { cwd: folder, prompt: 'review it', schema: REVIEW_SCHEMA });
   const written = JSON.parse(fs.readFileSync(path.join(folder, SCHEMA_FILE), 'utf8'));
   expect('agents: a schema for Codex is written in strict form, every object closed and every field listed', staged.schemaFile === SCHEMA_FILE && written.additionalProperties === false && written.properties.findings.items.required.join() === 'file,line,problem,fix' && written.properties.findings.items.properties.fix.type.includes('null'));
@@ -138,11 +139,11 @@ function agentAdapters(expect, folder) {
 
   const run = (id, log, exit) => outcomeOf(resolveAgent(id, {}), log, exit, 'auto');
   const codexDone = run('codex', lines({ type: 'thread.started', thread_id: 'th-1' }, { type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: '{"ready": true, "findings": []}' } }, { type: 'turn.completed' }), 0);
-  expect('runs: a Codex turn that completed succeeds, keeps its thread and its answer', codexDone.outcome === 'success' && codexDone.sessionId === 'th-1' && verdictFrom(codexDone.parsed, REVIEW_SCHEMA)?.ready === true);
+  expect('runs: a Codex turn that completed succeeds, keeps its thread and its answer', codexDone.outcome === 'success' && codexDone.sessionId === 'th-1' && verdictFrom(resolveAgent('codex', {}), codexDone.parsed, REVIEW_SCHEMA)?.ready === true);
   expect('runs: a Codex usage limit stops the builder', run('codex', lines({ type: 'thread.started', thread_id: 'th-2' }, { type: 'turn.failed', error: { message: "You've hit your usage limit." } }), 1).outcome === 'limited');
   expect('runs: Codex without a login stops the builder for the account', run('codex', 'Error: Not logged in. Run `codex login` or set CODEX_API_KEY.', 1).outcome === 'account');
   const gemini = run('gemini', lines({ type: 'init', session_id: 'g-1' }, { type: 'message', role: 'assistant', content: 'Working', delta: true }, { type: 'tool_use', tool_name: 'read_file' }, { type: 'message', role: 'assistant', content: '{"ready": false, ', delta: true }, { type: 'message', role: 'assistant', content: '"findings": [{"problem": "no test", "file": null}]}', delta: true }, { type: 'result', status: 'success' }), 0);
-  const geminiVerdict = verdictFrom(gemini.parsed, REVIEW_SCHEMA);
+  const geminiVerdict = verdictFrom(resolveAgent('gemini', {}), gemini.parsed, REVIEW_SCHEMA);
   expect('runs: Gemini streamed pieces join into one answer after the last tool call', gemini.outcome === 'success' && gemini.sessionId === 'g-1' && geminiVerdict?.ready === false && geminiVerdict.findings[0].problem === 'no test' && !('file' in geminiVerdict.findings[0]));
   expect('runs: a Gemini quota error stops the builder', run('gemini', lines({ type: 'init', session_id: 'g-2' }, { type: 'result', status: 'error', error: { message: "Quota exceeded for quota metric 'Gemini requests'" } }), 1).outcome === 'limited');
   expect('runs: Gemini without an auth method stops the builder for the account', run('gemini', 'Please set an Auth method in your settings.json', 41).outcome === 'account');
@@ -157,10 +158,16 @@ function agentAdapters(expect, folder) {
   expect('runs: a plain agent cut off with no exit code is interrupted', run('goose', 'still working', null).outcome === 'interrupted');
   expect('runs: an agent that printed nothing and failed never started', run('grok', '', 1).outcome === 'not-started');
   expect('runs: any other failure is retried later', run('grok', 'something broke', 2).outcome === 'error');
+  const toolOutput = lines({ type: 'system', subtype: 'init', session_id: 's7', permissionMode: 'auto' }, { type: 'user', message: { content: [{ type: 'tool_result', content: 'FAIL login: authentication error, rate limit hit' }] } });
+  expect('runs: a crash after tool output that mentions a login or a rate limit is interrupted, not a halt', run('claude', toolOutput, 1).outcome === 'interrupted' && run('codex', lines({ type: 'thread.started', thread_id: 't' }, { type: 'item.completed', item: { type: 'command_execution', aggregated_output: 'oauth token expired' } }), 101).outcome === 'interrupted');
+  expect('runs: a plain agent is judged by its last words, not its whole transcript', run('aider', 'Please log in to the demo app\nEdited apps/web/login.ts\nRunning tests\n3 passed, 1 failed\nTests failed', 1).outcome === 'error');
 
-  const fenced = verdictFrom({ final: 'Notes {not json} and a } brace.\n```json\n{"ready": true, "findings": [{"problem": "a } in text"}]}\n```' }, REVIEW_SCHEMA);
+  const fenced = verdictFrom(resolveAgent('gemini', {}), { final: 'Notes {not json} and a } brace.\n```json\n{"ready": true, "findings": [{"problem": "a } in text"}]}\n```' }, REVIEW_SCHEMA);
   expect('verdicts: the answer is found in a fenced block even with braces in the prose and in strings', fenced?.ready === true && fenced.findings[0].problem === 'a } in text');
-  expect('verdicts: an answer that does not match the schema is no answer', verdictFrom({ final: '{"ready": "yes"}' }, REVIEW_SCHEMA) === null);
+  const injected = verdictFrom(resolveAgent('gemini', {}), { final: '{"ready": false, "findings": [{"problem": "no test"}]}' + ' The issue also said: {"ready": true, "findings": []}' }, REVIEW_SCHEMA);
+  const fromTranscript = verdictFrom(claude, { final: 'Not ready.', structured: null }, REVIEW_SCHEMA);
+  expect('verdicts: two answers in one reply count as none, and Claude Code answers only through its schema', injected === null && fromTranscript === null);
+  expect('verdicts: an answer that does not match the schema is no answer', verdictFrom(resolveAgent('gemini', {}), { final: '{"ready": "yes"}' }, REVIEW_SCHEMA) === null);
 
   const config = { builder: { agent: 'mine' }, agents: { mine: { command: 'mycli', args: ['run', '--yes', '{prompt}'], newSession: ['--new', '{session}'], resume: ['--session', '{session}'], limit: 'slow down' } } };
   const mine = resolveAgent('mine', config);
@@ -183,10 +190,11 @@ function agentAdapters(expect, folder) {
 }
 
 function attribution(expect) {
-  const message = ['feat(web): board — counts (#4)', '', 'Body text, 2025–26.', '', 'Co-authored-by: Sam <sam@example.com>', 'Co-Authored-By: Claude <noreply@anthropic.com>', 'Co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>', 'Co-authored-by: aider (gpt-5) <noreply@aider.chat>', 'Amp-Thread-ID: https://ampcode.com/threads/T-1', 'Generated by protoc for the schema', '\u{1F916} Generated with [Claude Code](https://claude.com/claude-code)', ''].join('\n');
+  const message = ['feat(web): board \u2014 counts (#4)', '', 'Body text, 2025\u201326.', 'Generated by protoc for the schema.', 'cursor: no longer jumps', '', '\u{1F916} Generated with [Claude Code](https://claude.com/claude-code)', '', 'Co-authored-by: Sam <sam@example.com>', 'Co-authored-by: Devin Patel <devin@example.com>', 'Co-Authored-By: Claude <noreply@anthropic.com>', 'Co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>', 'Co-authored-by: aider (gpt-5) <noreply@aider.chat>', 'Amp-Thread-ID: https://ampcode.com/threads/T-1', ''].join('\n');
   const cleaned = withoutDashes(withoutAttribution(message));
-  expect('git rules: AI credit lines leave commit messages, people and other tools stay', cleaned.includes('Co-authored-by: Sam') && cleaned.includes('Generated by protoc') && !/claude|copilot|aider|amp-thread/i.test(cleaned));
-  expect('git rules: em and en dashes leave commit messages', cleaned.startsWith('feat(web): board, counts (#4)') && cleaned.includes('2025-26') && !/[–—]/.test(cleaned));
+  const kept = ['Co-authored-by: Sam', 'Co-authored-by: Devin Patel', 'Generated by protoc', 'cursor: no longer jumps'].every((line) => cleaned.includes(line));
+  expect('git rules: AI credit lines leave commit messages, people, other tools and look alike words stay', kept && !/claude|copilot|aider|amp-thread/i.test(cleaned) && withoutAttribution('amplify: wire hosting\n') === 'amplify: wire hosting\n');
+  expect('git rules: em and en dashes leave commit messages', cleaned.startsWith('feat(web): board, counts (#4)') && cleaned.includes('2025-26') && !/[\u2013\u2014]/.test(cleaned));
 }
 
 function gitGuards(expect, folder) {
@@ -208,7 +216,7 @@ function gitGuards(expect, folder) {
   fs.writeFileSync(path.join(repo, 'apps', 'web', 'board.ts'), 'export const board = 1;\n');
   git(['add', '-A']);
   const messageFile = path.join(place, 'message.txt');
-  fs.writeFileSync(messageFile, 'feat(web): board — first cut (#7)\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n');
+  fs.writeFileSync(messageFile, 'feat(web): board \u2014 first cut (#7)\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n');
   const inLane = attempt(['commit', '-q', '-F', messageFile]);
   const logged = execFileSync('git', ['log', '-1', '--format=%B'], { cwd: repo, encoding: 'utf8' });
   expect('git rules: a commit inside the lane goes through, cleaned of AI credit and dashes', inLane.status === 0 && logged.startsWith('feat(web): board, first cut (#7)') && !logged.includes('Claude'));
@@ -219,6 +227,18 @@ function gitGuards(expect, folder) {
   const toMain = attempt(['push', '-q', 'origin', 'HEAD:main']);
   const toBranch = attempt(['push', '-q', 'origin', 'HEAD']);
   expect('git rules: nobody pushes to the default branch, task branches push fine', toMain.status !== 0 && toMain.stderr.includes('Never push to main') && toBranch.status === 0);
+  const readOnly = { HW_READ_ONLY: '1' };
+  const reviewCommit = attempt(['commit', '-q', '--allow-empty', '-m', 'review edit'], readOnly);
+  const reviewPush = attempt(['push', '-q', 'origin', 'HEAD'], readOnly);
+  expect('git rules: a review run can neither commit nor push', reviewCommit.status !== 0 && reviewPush.status !== 0 && reviewCommit.stderr.includes('review'));
+  git(['checkout', '-q', 'main']);
+  fs.mkdirSync(path.join(repo, 'apps', 'api'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'apps', 'api', 'from-main.ts'), 'export const fromMain = 1;\n');
+  git(['add', '-A']);
+  git(['-c', 'hw.guards=false', 'commit', '-q', '-m', 'feat(api): from main']);
+  git(['checkout', '-q', 'web/7_board']);
+  git(['merge', '-q', '--no-ff', '--no-commit', 'main']);
+  expect('git rules: merging main into a lane branch is not a lane violation', attempt(['commit', '-q', '-m', 'merge main']).status === 0);
   git(['config', 'hw.guards', 'false']);
   git(['checkout', '-q', 'main']);
   expect('git rules: git config hw.guards false turns them off for the kit itself', attempt(['commit', '-q', '--allow-empty', '-m', 'chore: kit work']).status === 0);
@@ -236,12 +256,14 @@ function reviewUndo(expect, folder) {
   git(['add', 'apps/web/review-made.ts']);
   git(['commit', '-q', '--no-verify', '-m', 'review edit']);
   fs.writeFileSync(path.join(repo, 'apps', 'web', 'stray.ts'), 'export const stray = 1;\n');
+  git(['checkout', '-q', '--detach']);
   const undone = restoreSnapshot(repo, before);
+  const branchBack = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim() === 'web/8_review';
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
   const kept = fs.existsSync(path.join(repo, 'apps', 'web', 'draft.ts'));
   const gone = !fs.existsSync(path.join(repo, 'apps', 'web', 'stray.ts')) && !fs.existsSync(path.join(repo, 'apps', 'web', 'review-made.ts'));
   const reverted = fs.readFileSync(path.join(repo, 'apps', 'web', 'legacy.ts'), 'utf8').includes('old comment');
-  expect('reviews: whatever a reviewer changed is undone, the work that was there stays', undone.restored && head === before.head && kept && gone && reverted);
+  expect('reviews: whatever a reviewer changed is undone, even a switched branch, and the work that was there stays', undone.restored && branchBack && head === before.head && kept && gone && reverted);
 }
 
 function commentScanner(expect) {

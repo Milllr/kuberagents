@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chooseAgent, installHint, locateAgent, resolveAgent } from '../core/agents.mjs';
+import { chooseAgent, installHint, keepOutOfGit, locateAgent, resolveAgent } from '../core/agents.mjs';
 import { loadConfig } from '../core/config.mjs';
 import { EXIT, HwError, fail, usage } from '../core/errors.mjs';
 import { readText } from '../core/files.mjs';
@@ -28,6 +28,7 @@ function planModePrompt(issue, lane) {
 }
 
 const SESSION_BEAT_MS = 60_000;
+const QUIET_SESSION_MS = 40 * 60_000;
 
 function worktreeFingerprint(worktree) {
   const head = git(['rev-parse', 'HEAD'], { cwd: worktree }).out;
@@ -45,14 +46,16 @@ function worktreeFingerprint(worktree) {
 function watchSession(spec, { cwd, env, root, worktree, issue }) {
   const checkpointMinutes = loadConfig(root).builder.checkpointMinutes;
   let last = worktreeFingerprint(worktree);
+  let changedAt = Date.now();
   return new Promise((resolve) => {
     const child = spawn(spec.command, spec.args, { cwd, env, stdio: 'inherit', windowsVerbatimArguments: spec.verbatim });
     const stay = () => {};
     process.on('SIGINT', stay);
     const timer = setInterval(() => {
       const now = worktreeFingerprint(worktree);
-      if (now === last) return;
+      if (now !== last) changedAt = Date.now();
       last = now;
+      if (Date.now() - changedAt > QUIET_SESSION_MS) return;
       const due = claimBeat(root, issue, checkpointMinutes);
       if (due) sendBeat({ main: root, cwd: worktree, issue, checkpoint: due.checkpoint });
     }, SESSION_BEAT_MS);
@@ -74,6 +77,7 @@ function openAgent(root, worktree, { lane, issue, agentId }) {
   const agent = resolveAgent(agentId, config) ?? fail(`"${agentId}" is not a known agent. Run node hw agents to see them.`);
   const located = locateAgent(agent) ?? fail(`${agent.name} is not on PATH. Install it: ${installHint(agent)}`);
   const prompt = planModePrompt(issue, lane);
+  keepOutOfGit(agent, git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: root }).out);
   const { cwd, args } = agent.interactive({ prompt, root, worktree: worktree.path, name: worktree.name });
   const spec = launchSpec(located.file, [...located.prefix, ...args]);
   say(`\nOpening ${agent.name} in ${worktree.name}, plan first ...\n`);

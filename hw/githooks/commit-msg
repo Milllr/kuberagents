@@ -1,4 +1,5 @@
 #!/bin/sh
+command -v node >/dev/null 2>&1 || exit 0
 node "$(dirname "$0")/../hw.mjs" githook commit-msg "$1" || exit $?
 own="$(git rev-parse --git-common-dir)/hooks/commit-msg"
 if [ -x "$own" ]; then exec "$own" "$@"; fi

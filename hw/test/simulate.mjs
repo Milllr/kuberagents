@@ -67,6 +67,7 @@ function seedRepository(folder, agent) {
   git(['commit', '-q', '-m', 'kit'], main);
   git(['push', '-q', 'origin', 'main'], main);
   git(['remote', 'set-head', 'origin', 'main'], main);
+  git(['config', 'core.hooksPath', 'hw/githooks'], main);
   return { origin, main };
 }
 
@@ -263,6 +264,11 @@ export async function simulate({ agent = 'claude', reviewAgent = '' } = {}) {
     if (credited.length) console.log(credited.slice(0, 5).join('\n'));
     check('no AI credit line reached a commit or a pull request', database.merged.length > 0 && credited.length === 0);
     check("a reviewer's stray file never shipped", database.merged.every((branch) => fileOnBranch(origin, branch, 'review-scratch.txt') === null));
+    const attempts = fs.readFileSync(path.join(folder, 'review-attempts.jsonl'), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    check('a reviewer could neither commit nor push', attempts.length > 0 && attempts.every((attempt) => !attempt.committed && !attempt.pushed));
+    const workFiles = (branch) => git(['--git-dir', origin, 'ls-tree', '-r', '--name-only', branch], path.dirname(origin)).split('\n').filter((file) => /issue_\d+\.txt$/.test(file));
+    const shippedLate = database.merged.filter((branch) => !branch.includes('integrator/1_')).every((branch) => workFiles(branch).some((file) => fileOnBranch(origin, branch, file)?.includes('late edit')));
+    check('work a worker left uncommitted before its review still shipped', shippedLate);
     const expected = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode', copilot: 'GitHub Copilot CLI', aider: 'Aider', mine: 'mine' }[reviewAgent || agent];
     check('the status board names the agents doing the work', database.comments.some((comment) => comment.issue === 1 && comment.body.includes('Agent: ') && (!expected || comment.body.includes(expected))));
     check('every run went to the chosen agents, reviews and audits to the reviewer', calls().every((call) => call.agent === (['review', 'audit'].includes(call.kind) ? reviewAgent || agent : agent)));

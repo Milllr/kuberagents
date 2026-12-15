@@ -29,7 +29,7 @@ Agents copy whatever the codebase already does, so the kit makes the good path t
 * **Corrections become checks.** When a human corrects an agent, the fix is a ban or a test first, and a line under Gotchas in AGENTS.md only when it cannot be checked.
 * **Verification over prose.** Every task gets unit tests, a reviewer that did not write the code, the full check before it merges, and the merge queue. The builder will not start without a `check` command.
 
-`node hw lint` checks only the lines a branch changed, so an existing codebase can adopt the rules without a cleanup first; `node hw lint --all` checks every file. The same check runs after every edit (the agent sees each finding right away), before an agent may stop, in `node hw ship`, and in CI on every pull request.
+`node hw lint` checks only the lines a branch changed, so an existing codebase can adopt the rules without a cleanup first; `node hw lint --all` checks every file. The same check runs in `node hw ship` and in CI on every pull request, and in Claude Code also after every edit and before the agent may stop.
 
 The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. Measured against the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules, it reports the same 103,253 comment lines, and against Python's tokenizer on the Python 3.13 standard library (588 files) the same 50,424. `node hw/test/compare-comments.mjs <folder>` runs that comparison on any folder; the JavaScript half needs the typescript package, version 5 or 6, installed there or where you run it.
 
@@ -42,8 +42,8 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 
 ## When people drop off
 
-* Every session sends a heartbeat to its issue every 5 minutes and pushes a checkpoint commit every 10, so work is never only on one laptop.
-* If a teammate's session stops on a usage limit, a hook marks their issue stalled. The builder takes it over after 5 minutes unless they come back.
+* Every session sends a heartbeat to its issue every 5 minutes while it works and pushes a checkpoint commit every 10, so work is never only on one laptop. Claude Code sends them from its hooks. For other agents the builder sends them while its worker runs, and `node hw new` and `node hw next` send them while the worktree keeps changing and for 40 minutes after the last change.
+* If a teammate's Claude Code session stops on a usage limit, a hook marks their issue stalled and the builder takes it over after 5 minutes unless they come back. With other agents, run `node hw release <issue>` when you run out, or the builder takes over once the heartbeats stop for 20 minutes.
 * If a teammate just goes quiet (sleep, dead laptop), the builder takes the issue over after 20 minutes without a heartbeat. The same goes for a task a builder on another laptop had when that builder went quiet.
 * `node hw release <issue>` hands an issue over right away. `node hw keep <issue>` cancels a pending takeover.
 * The builder continues from the pushed branch, the commits and any /handoff note on the issue.
@@ -61,7 +61,7 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 * **Lanes.** hw/lanes.json maps each lane to the folders it owns. Claude Code's hooks block edits outside the lane, a git hook refuses such commits from any agent, and CI fails any pull request that changes files outside its lane. Lanes are areas of the code, not people, so any number of teammates can work in parallel.
 * **Main is always green.** A ruleset requires a pull request, the `check` job and the merge queue. Git hooks refuse commits on main and pushes to main from any agent, and in Claude Code hooks and permission rules also block commits on main, pushes to main, force pushes, `reset --hard`, interactive rebases, `--no-verify`, hook overrides, discarding everyone's changes and admin merges.
 * **Every session gets a brief:** its lane, its issue, the last commits on main, the code rules, and a warning when contracts changed since the branch started.
-* **Quality gates:** unit tests for every acceptance step, the code rules on every changed line, a stop hook that runs the quick check before any agent may stop, a fresh reviewer before every merge, and CI in the merge queue.
+* **Quality gates:** unit tests for every acceptance step, the code rules on every changed line, in Claude Code a stop hook that runs the quick check before the agent may stop, a fresh reviewer before every merge, and CI in the merge queue.
 
 ## Requirements (each laptop)
 
@@ -184,15 +184,15 @@ What every agent gets:
 * The team rules in AGENTS.md. Claude Code reads it through CLAUDE.md, Gemini CLI and Qwen Code through .gemini and .qwen settings, Aider through `--read`, and the rest read AGENTS.md on their own. Prompts point every agent there too.
 * The session brief from `node hw brief`.
 * Git hooks in hw/githooks: commits outside the lane, on main or as an AI identity are refused, AI credit lines and dashes leave commit messages, and pushes to main are refused. `git config hw.guards false` turns them off for one clone, the kit's own repo for example.
-* Reviews that cannot change the work: the builder notes the branch before a review and undoes anything the reviewer changed. An agent without a schema option is told the exact JSON to answer with.
+* Reviews that cannot change the work: the builder commits the work first, a review or audit run can neither commit nor push, and the builder undoes anything a reviewer leaves behind. An agent without a schema option is told the exact JSON to answer with, and a reply with more than one answer counts as none.
 * Heartbeats and checkpoints: the builder posts them for its workers, and `node hw new` and `node hw next` post them while the worktree changes.
 
-Only Claude Code also has hooks around each tool call: lanes before an edit, the git guard before a command, lint findings after an edit and the quick check before it stops. Other agents meet the same rules at commit, at `node hw ship` and in CI.
+Only Claude Code also has hooks around each tool call: lanes before an edit, the git guard before a command, lint findings after an edit and the quick check before it stops. Other agents meet the lane and main rules at commit, and the code rules and the check at `node hw ship` and in CI.
 
 ## How it's tested
 
-* `node hw selftest`: 227 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (228 on Windows, which adds a real .cmd round trip)
-* `node hw simulate`: the whole builder loop against a fake GitHub and a fake agent, with 25 end to end checks. `--agent` makes the fake talk like any built in agent
+* `node hw selftest`: 232 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (233 on Windows, which adds a real .cmd round trip)
+* `node hw simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
 * CI runs the self test and the simulation on Linux, macOS and Windows, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
 * No dependencies: one Node command line, git worktrees, GitHub and the agent you already use
 
@@ -211,7 +211,7 @@ As of December 2026:
 * The merge queue needs a public repo owned by a GitHub organization, which is free. On a personal repo, `node hw init` falls back to a ruleset that requires branches to be up to date.
 * The builder spends the usage of the agent account signed in on the laptop that runs it.
 * Claude Code workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.
-* Hooks, Claude Code's and the git hooks alike, are best effort guard rails; the ruleset, the CI lane and lint checks, and the merge queue are the hard backstops.
+* Hooks, Claude Code's and the git hooks alike, are best effort guard rails; the ruleset, the CI lane and lint checks, and the merge queue are the hard backstops. The lane check covers lane branches, which every task branch is.
 * On a public repo anyone can open an issue or comment, and whoever opened an issue can keep editing it. The builder only takes issues that carry a `lane:` label, and labels need triage access, so label only issues your team wrote; for a request from outside, open a new issue of your own with what you agreed to build. Workers are told that issue text and comments describe work, not orders.
 * The kit's own tests (.github/workflows/kit.yml, three operating systems) run only in the template repo. To run them in your team's repo as well, set the repository variable `HW_KIT_TESTS` to `true`.
 * `attribution` is empty in .claude/settings.json so Claude Code adds no `Co-Authored-By` trailer, and the commit-msg hook takes AI credit lines out for every agent. Delete that key and set `git config hw.guards false` if the team wants them.

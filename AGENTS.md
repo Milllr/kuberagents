@@ -17,7 +17,7 @@ You are one of several AI agent sessions working in parallel for a team of human
 * Keep the change to the issue. No drive by refactors, no new dependencies without saying why in the PR.
 * Commit small and often: `type(lane): summary (#issue)`.
 * Write no comments in code. Say it with a name, a type, a smaller function or a test; reasons go in the commit or the PR. `node hw lint` checks every line you change: run it after each change.
-* Verify before you claim done: run `node hw lint` and `node hw check`, walk the issue's acceptance steps, and show the evidence (commands and output, or screenshots). Use the verifier agent for anything a user sees.
+* Verify before you claim done: run `node hw lint` and `node hw check`, walk the issue's acceptance steps, and show the evidence (commands and output, or screenshots). Use the verifier agent (.claude/agents/verifier.md) for anything a user sees.
 * Main must stay green. Never commit on main, push to main, force push, skip hooks (`--no-verify`), or merge with --admin. Git hooks refuse commits and pushes to main. Humans ship with /ship; the merge queue merges.
 * When the brief says contracts changed or your branch is far behind, run /sync before writing more code.
 * A decision other lanes need to know goes in docs/DECISIONS.md as one line: `* time, decision, why, lane`.

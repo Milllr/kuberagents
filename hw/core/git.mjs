@@ -93,7 +93,7 @@ function stageWork(cwd) {
 export function commitAll(cwd, message) {
   if (!hasChanges(cwd)) return { committed: false, leftOut: [] };
   const leftOut = stageWork(cwd);
-  return { committed: git(['commit', '-q', '--no-verify', '-m', message], { cwd }).ok, leftOut };
+  return { committed: git(['-c', 'hw.guards=false', 'commit', '-q', '-m', message], { cwd }).ok, leftOut };
 }
 
 export function untrackedFiles(cwd) {
@@ -103,18 +103,22 @@ export function untrackedFiles(cwd) {
 
 export function snapshot(cwd) {
   const head = git(['rev-parse', 'HEAD'], { cwd });
-  return head.ok ? { head: head.out, untracked: untrackedFiles(cwd) } : null;
+  const branch = git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd });
+  return head.ok ? { head: head.out, branch: branch.ok ? branch.out : null, untracked: untrackedFiles(cwd) } : null;
 }
 
 export function restoreSnapshot(cwd, saved) {
   if (!saved?.head || !fs.existsSync(cwd)) return { restored: false };
+  const branchNow = git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { cwd });
+  const switched = Boolean(saved.branch) && (!branchNow.ok || branchNow.out !== saved.branch);
+  if (switched) git(['checkout', '-q', '-f', saved.branch], { cwd });
   const moved = git(['rev-parse', 'HEAD'], { cwd }).out !== saved.head;
   const added = untrackedFiles(cwd).filter((file) => !saved.untracked.includes(file));
   const dirty = git(['status', '--porcelain', '--untracked-files=no'], { cwd }).out.length > 0;
-  if (!moved && !dirty && !added.length) return { restored: false };
+  if (!switched && !moved && !dirty && !added.length) return { restored: false };
   if (moved || dirty) git(['reset', '-q', '--hard', saved.head], { cwd });
   for (const file of added) fs.rmSync(path.join(cwd, file), { force: true });
-  return { restored: true, moved, files: added.length };
+  return { restored: true, moved: moved || switched, files: added.length };
 }
 
 export function pushBranch(cwd, timeout = 120_000) {

@@ -13,7 +13,7 @@ const SUBSTITUTION_TEXT = /\$\([^()]*\)|`[^`]*`/g;
 const SHELL = /^(?:.*[\\/])?(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd)(?:\.exe)?$/i;
 const SHELL_COMMAND_FLAG = /^(?:-[A-Za-z]*c|-command|\/c)$/i;
 const NODE = /^(?:.*[\\/])?node(?:\.exe)?$/i;
-const KUBA = /(?:^|[\\/])kuba(?:\.ts)?$/i;
+const KUBA = /(?:^|[\\/])kuba(?:[\\/](?:index\.js|kuba\.ts)?)?$/i;
 const DIRECTORY_CHANGES = new Set(['cd', 'pushd', 'Set-Location', 'sl']);
 const COMMAND_PREFIXES = new Set(['sudo', 'env', 'exec', 'command', 'nohup', 'time', 'nice', 'xargs']);
 const UNKNOWN_TEXT = '$_';
@@ -247,8 +247,17 @@ function ghRuling(gh: readonly string[]): string | null {
   return null;
 }
 
+function runByNode(words: readonly string[], index: number): boolean {
+  for (let before = index - 1; before >= 0; before--) {
+    const word = words[before] ?? '';
+    if (NODE.test(word)) return true;
+    if (!word.startsWith('-')) return false;
+  }
+  return false;
+}
+
 function removesTaskWorktree(words: readonly string[]): boolean {
-  const at = words.findIndex((word, index) => KUBA.test(word) && NODE.test(words[index - 1] ?? ''));
+  const at = words.findIndex((word, index) => KUBA.test(word) && runByNode(words, index));
   return at !== -1 && words[at + 1] === 'done';
 }
 

@@ -94,7 +94,7 @@ export const init = defineCommand({
     say(`Creating ${repo} from template ${template} ...`);
     const created = new GitHub().call(['repo', 'create', repo, values.private ? '--private' : '--public', '--template', template], { timeout: 120_000 });
     if (!created.ok && !/already exists/i.test(created.err)) fail(created.err);
-    return finish(configureRepository(new GitHub({ repo }), KIT_ROOT), `Next: gh repo clone ${repo}, then everyone runs node kuba setup inside it.`);
+    return finish(configureRepository(new GitHub({ repo }), KIT_ROOT), `Next: gh repo clone ${repo}, then inside it run node kuba invite <github user> for each teammate.`);
   },
 });
 

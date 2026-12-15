@@ -61,6 +61,15 @@ export function writeJSONAtomic(file: string, value: unknown): void {
   writeFileAtomic(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+export function removeFile(file: string): boolean {
+  try {
+    fs.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function removeQuietly(target: string): boolean {
   try {
     fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

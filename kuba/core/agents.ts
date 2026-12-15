@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readJSON } from './files.ts';
 import { findExecutable, launchSpec, run, versionAtLeast } from './proc.ts';
+import { isRecord, isTextList } from './shapes.ts';
 
 export const PROMPT_FILE = '.kuba/prompt.md';
 export const SCHEMA_FILE = '.kuba/verdict-schema.json';
@@ -134,10 +135,6 @@ const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
 
 function emptyRun(): ParsedRun {
   return { events: 0, sessionId: null, done: false, ok: false, final: '', structured: null, error: null, code: null, retry: null, mode: null };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function jsonLines<T>(text: string): T[] {
@@ -492,7 +489,7 @@ export function agentProblems(config: AgentConfig): string[] {
     if (!spec || typeof spec.command !== 'string' || !spec.command.trim()) problems.push(`${where} needs a "command"`);
     for (const key of ['args', 'model', 'resume', 'newSession', 'review', 'interactive']) {
       const list = spec?.[key];
-      if (list !== undefined && !(Array.isArray(list) && list.every((item) => typeof item === 'string'))) problems.push(`${where}.${key} must be a list of strings`);
+      if (list !== undefined && !isTextList(list)) problems.push(`${where}.${key} must be a list of strings`);
     }
     if (spec?.output !== undefined && !AGENT_OUTPUTS.includes(String(spec.output))) problems.push(`${where}.output must be one of ${AGENT_OUTPUTS.join(', ')}`);
     for (const key of ['limit', 'account']) {
@@ -681,18 +678,20 @@ function jsonObjects(text: string): unknown[] {
   return found;
 }
 
+function fitsType(value: unknown, type: string, schema: JsonSchema): boolean {
+  if (type === 'boolean') return typeof value === 'boolean';
+  if (type === 'string') return typeof value === 'string';
+  if (type === 'integer') return Number.isInteger(value);
+  if (type === 'null') return value === null;
+  if (type === 'array') return Array.isArray(value) && value.every((item) => !schema.items || fitsSchema(item, schema.items));
+  if (type !== 'object' || !isRecord(value)) return false;
+  if (!(schema.required ?? []).every((key) => key in value)) return false;
+  return Object.entries(schema.properties ?? {}).every(([key, rule]) => !(key in value) || fitsSchema(value[key], rule));
+}
+
 function fitsSchema(value: unknown, schema: JsonSchema): boolean {
-  if (!isRecord(value)) return false;
-  for (const key of schema.required ?? []) if (!(key in value)) return false;
-  for (const [key, rule] of Object.entries(schema.properties ?? {})) {
-    if (!(key in value)) continue;
-    const actual = value[key];
-    if (rule.type === 'boolean' && typeof actual !== 'boolean') return false;
-    if (rule.type === 'string' && typeof actual !== 'string') return false;
-    if (rule.type === 'integer' && !Number.isInteger(actual)) return false;
-    if (rule.type === 'array' && !Array.isArray(actual)) return false;
-  }
-  return true;
+  const types = [schema.type ?? []].flat();
+  return types.length === 0 || types.some((type) => fitsType(value, type, schema));
 }
 
 function withoutNulls(value: unknown): unknown {

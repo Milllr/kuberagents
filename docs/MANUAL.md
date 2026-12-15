@@ -155,7 +155,7 @@ In Claude Code these are slash commands and subagents. Every other agent reads t
 | `agent` | claude | The agent workers run with (see [Any AI agent](#any-ai-agent)) |
 | `reviewAgent` | empty | A different agent for reviews and audits; empty means the same one |
 | `workers` | 3 | Agent workers at once |
-| `workerMemoryGB` | 2 | Memory each worker may need. The builder runs no more workers than fit in the machine's memory with 2 GB left free; 0 turns the limit off |
+| `workerMemoryGB` | 2 | Memory each worker may need. The builder runs no more workers than fit in the machine's memory with about 2 GB left free, so a laptop with 8 GB runs 3 and one with 4 GB runs 1; 0 turns the limit off |
 | `perLane` | 1 | Active tasks per lane, humans included |
 | `leaseMinutes` | 20 | Silence before the builder takes over someone else's issue |
 | `stallGraceMinutes` | 5 | Wait after a teammate's session stops on a limit |
@@ -218,9 +218,9 @@ Only Claude Code also has hooks around each tool call: lanes before an edit, the
 
 ## How it's tested
 
-* `node kuba selftest`: 242 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, invites, the code rules, log pruning and command quoting (243 on Windows, which adds a real .cmd round trip)
+* `node kuba selftest`: 249 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, invites, the code rules, log pruning and command quoting (250 on Windows, which adds a real .cmd round trip)
 * `node kuba simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
-* CI type checks the kit with TypeScript 7 in strict mode, runs the self test and the simulation on Linux, macOS and Windows, on Node 22.18 and on the newest Node, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
+* CI type checks the kit with TypeScript 7 in strict mode, runs the self test and the simulation on Linux, macOS and Windows with Node 22, and on Linux with Node 22.18.0 and Node 26 too, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
 * Nothing to install: TypeScript that Node runs as it is, git worktrees, GitHub and the agent you already use
 
 ## How it compares
@@ -236,7 +236,9 @@ As of December 2026:
 ## Notes
 
 * The kit is TypeScript that Node runs directly: Node 22.18 and newer strip the types at load, so there is no build step and nothing to install, and the code uses only syntax Node can strip. kuba/index.js is the one JavaScript file, so an older Node prints which version to install instead of a syntax error. kuba/package.json pins TypeScript and the Node types for the type check in CI.
-* The builder keeps its footprint small: it deletes worker logs older than 3 days or beyond the newest 60, keeps the newest 50 stop events, removes each task's worktree when its PR merges, and fits the number of workers to the machine's memory.
+* The kit keeps its footprint small: the builder deletes worker logs older than 3 days or beyond the newest 60, removes each task's worktree when its PR merges and fits the number of workers to the machine's memory, and Claude Code's stop hook keeps only the newest 50 stop events from the last 14 days.
+* kuba/ is TypeScript with its own tsconfig, so keep it out of the project's own tools: a root tsconfig, linter or test config excludes `kuba`. `node kuba setup` warns when a root tsconfig reaches into it, and the plan's skeleton task sets this up.
+* The line `node kuba invite` prints chains its steps with `&&`, which every common shell runs except Windows PowerShell 5. On Windows, paste it into Git Bash, cmd or PowerShell 7.
 * The merge queue needs a public repo owned by a GitHub organization, which is free. On a personal repo, `node kuba init` falls back to a ruleset that requires branches to be up to date.
 * The builder spends the usage of the agent account signed in on the laptop that runs it.
 * Claude Code workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.

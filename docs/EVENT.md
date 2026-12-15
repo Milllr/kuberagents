@@ -1,6 +1,6 @@
 # Event
 
-Fill this in from the hacker package. Every agent reads it for the clock and the rules.
+Fill this in from the hacker package. /spec and /grill-me read it for the clock and the rules.
 
 ## Basics
 

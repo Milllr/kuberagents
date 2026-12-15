@@ -2,6 +2,7 @@ import path from 'node:path';
 import { agentProblems, type CustomAgent } from './agents.ts';
 import { readSettingsJSON } from './files.ts';
 import type { Lanes } from './lanes.ts';
+import { isTextList } from './shapes.ts';
 
 export const COMMAND_KEYS = ['setup', 'check', 'quickCheck', 'dev'] as const;
 
@@ -82,10 +83,6 @@ function compiles(pattern: string, flags: unknown = ''): boolean {
   } catch {
     return false;
   }
-}
-
-function isTextList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((entry) => typeof entry === 'string');
 }
 
 export function configProblems(config: Config, lanes?: Lanes): string[] {

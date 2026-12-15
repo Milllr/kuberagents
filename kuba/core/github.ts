@@ -98,6 +98,10 @@ export class GitHub {
     return this.#login ?? '';
   }
 
+  isTemplate(): boolean {
+    return this.call(['repo', 'view', '--json', 'isTemplate', '--jq', '.isTemplate']).out.trim() === 'true';
+  }
+
   repoName(): RunResult {
     return this.call(['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']);
   }

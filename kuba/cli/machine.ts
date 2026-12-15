@@ -1,6 +1,8 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import path from 'node:path';
 import { agentIds, agentProblemsOnThisMachine, agentVersion, chooseAgent, installHint as agentInstallHint, locateAgent, resolveAgent, type Agent } from '../core/agents.ts';
 import { configProblems, loadConfig } from '../core/config.ts';
+import { readText } from '../core/files.ts';
 import { EXIT, fail } from '../core/errors.ts';
 import { git, repoRoot } from '../core/git.ts';
 import { HOOKS_PATH, installGuards } from '../core/guards.ts';
@@ -59,6 +61,17 @@ function machineChecks(agent: Agent | null): Check[] {
   return checks;
 }
 
+export function tsconfigsReachingKit(root: string): string[] {
+  return readdirSync(root)
+    .filter((name) => /^tsconfig(?:\..+)?\.json$/.test(name))
+    .filter((name) => {
+      const text = readText(path.join(root, name));
+      const include = /"include"\s*:\s*\[([^\]]*)\]/.exec(text)?.[1];
+      const reaches = include === undefined ? !/"files"\s*:/.test(text) : /"(?:\.\/)?(?:\*|kuba)/.test(include);
+      return reaches && !/"exclude"\s*:\s*\[[^\]]*"(?:\.\/)?kuba(?:\/(?:\*\*)?)?"/.test(text);
+    });
+}
+
 function repoChecks(root: string): Check[] {
   const checks: Check[] = [];
   for (const [key, value] of LOCAL_GIT_SETTINGS) {
@@ -70,6 +83,7 @@ function repoChecks(root: string): Check[] {
   const origin = git(['remote', 'get-url', 'origin'], { cwd: root });
   checks.push({ label: `origin ${origin.out || 'missing'}`, passed: origin.ok, hint: 'add the GitHub remote: git remote add origin <url>', level: 'warn' });
   for (const problem of configProblems(loadConfig(root), loadLanes(root))) checks.push({ label: problem, passed: false, hint: '', level: 'fail' });
+  for (const name of tsconfigsReachingKit(root)) checks.push({ label: `${name} reaches into kuba/`, passed: false, hint: 'add "kuba" to its "exclude" so the type check skips the kit', level: 'warn' });
   return checks;
 }
 

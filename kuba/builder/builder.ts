@@ -647,9 +647,10 @@ export class Builder {
 
   workerLimit(): number {
     const { workers, workerMemoryGB } = this.settings;
-    if (workerMemoryGB <= 0) return workers;
-    const fits = Math.floor((os.totalmem() / 1024 ** 3 - MEMORY_KEPT_FREE_GB) / workerMemoryGB);
-    return Math.max(1, Math.min(workers, fits));
+    const wanted = Number.isFinite(workers) ? Math.max(0, Math.floor(workers)) : 0;
+    if (!Number.isFinite(workerMemoryGB) || workerMemoryGB <= 0) return wanted;
+    const fits = Math.round((os.totalmem() / 1024 ** 3 - MEMORY_KEPT_FREE_GB) / workerMemoryGB);
+    return Math.min(wanted, Math.max(1, fits));
   }
 
   pruneLogs(): void {

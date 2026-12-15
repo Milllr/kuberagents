@@ -230,7 +230,7 @@ const [group, action] = args;
 if (group === 'api') api();
 else if (group === 'issue') issueCommand(action);
 else if (group === 'pr') pullRequestCommand(action);
-else if (group === 'repo') print('team/hack');
+else if (group === 'repo') print(args.includes('isTemplate') ? String(database.template ?? false) : 'team/hack');
 else if (group === 'label') print('');
 else if (group === 'run') runCommand(action);
 else process.exit(1);

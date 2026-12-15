@@ -55,3 +55,4 @@ When a human has to correct an agent, make the correction a check first, so it c
 * Never use an em dash or an en dash anywhere: copy, labels, comments, docs, commit messages. Use a period, a comma or a colon.
 * Never add a Co-Authored-By, a session or thread line, or a "Generated with" line to a commit or a PR. Commits are authored as the person whose laptop it is, and a git hook takes such lines out.
 * Shell commands in docs and comments are one line, ready to paste. No backslash continuations.
+* kuba/ is the kit, with its own tsconfig. Keep it out of the project's tools: a root tsconfig excludes it (`"exclude": ["kuba"]`), and so does any linter or test config that would reach it, or the project's type check fails on kit files. `node kuba setup` warns when a root tsconfig reaches into it.

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { defaultBranch, git } from './git.ts';
 import { laneDecision, type LaneDecision } from './lanes.ts';
 import { Workspace } from './workspace.ts';
@@ -121,6 +122,9 @@ export function prePush(cwd: string, updates: string): GuardResult {
 
 export function installGuards(root: string): { installed: boolean; note: string | null } {
   const current = git(['config', '--get', 'core.hooksPath'], { cwd: root }).out.trim();
+  if (current && current !== HOOKS_PATH && !fs.existsSync(path.resolve(root, current))) {
+    return { installed: false, note: `core.hooksPath is ${current}, a folder that does not exist, so no git hooks run here. To turn the kit's hooks on: git config core.hooksPath ${HOOKS_PATH}` };
+  }
   if (current && current !== HOOKS_PATH) {
     return { installed: false, note: `core.hooksPath is ${current}, so the kit's git hooks (lanes, main, AI credit lines) are off here. CI still checks lanes and lint.` };
   }

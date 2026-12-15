@@ -8,6 +8,7 @@ import { conflictPrompt } from '../builder/prompts.ts';
 import type { Task } from '../builder/state.ts';
 import { pruneLogs, summarizeRun, workerAlive } from '../builder/worker.ts';
 import { COMMANDS } from '../cli/commands.ts';
+import { tsconfigsReachingKit } from '../cli/machine.ts';
 import { BUILT_IN_AGENTS, READ_PROMPT_FILE, SCHEMA_FILE, agentProblems, chooseAgent, outcomeOf, resolveAgent, runArgs, stageRun, strictSchema, verdictFrom, type Agent, type AgentConfig, type RunOutcome } from '../core/agents.ts';
 import { findComments, isDirective, isGenerated, languageOf } from '../core/comments.ts';
 import { RULE_DEFAULTS, configProblems, loadConfig } from '../core/config.ts';
@@ -402,6 +403,15 @@ function teammates(expect: Expect, folder: string) {
   expect('invite: an unknown user is named and the command fails', out.includes('ghost: GitHub has no user named ghost') && invited.status === 1);
   const wrong = kuba('invite', 'not a name');
   expect('invite: a username GitHub would not allow is refused before any call', wrong.status !== 0 && wrong.stderr.includes('is not a GitHub username'));
+  fs.writeFileSync(database, JSON.stringify({ me: 'me', seq: 0, template: true }));
+  const fromTemplate = kuba('invite', '@carol');
+  const project = path.join(folder, 'tsconfigs');
+  fs.mkdirSync(project, { recursive: true });
+  fs.writeFileSync(path.join(project, 'tsconfig.json'), '{ "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx"] }');
+  fs.writeFileSync(path.join(project, 'tsconfig.app.json'), '{ "include": ["src"] }');
+  fs.writeFileSync(path.join(project, 'tsconfig.node.json'), '{ "exclude": ["node_modules", "kuba"] }');
+  expect('setup: a root tsconfig that would type check the kit is named, one that stays out is not', tsconfigsReachingKit(project).join() === 'tsconfig.json');
+  expect('invite: run in the template, it refuses and says to invite from the team repo', fromTemplate.status === 1 && fromTemplate.stderr.includes('is the template'));
 }
 
 function shipping(expect: Expect, folder: string) {
@@ -476,8 +486,9 @@ function builderSteps(expect: Expect, folder: string) {
     return steps.join(' | ');
   };
   expect('builder: a CI fix that changed nothing reruns the failed checks', advance() === 'rerun | save');
-  const limit = (workerMemoryGB: number) => Builder.prototype.workerLimit.call({ settings: { workers: 3, workerMemoryGB } } as unknown as Builder);
+  const limit = (workerMemoryGB: number, workers = 3) => Builder.prototype.workerLimit.call({ settings: { workers, workerMemoryGB } } as unknown as Builder);
   expect('builder: workers never outgrow the memory of the machine, and 0 turns that limit off', limit(0) === 3 && limit(1_000_000) === 1);
+  expect('builder: a setting that is not a number never lifts the worker limit', limit(Number.NaN) === 3 && limit(2, Number.NaN) === 0 && limit(2, 0) === 0);
   const logs = path.join(place, 'logs');
   fs.mkdirSync(logs, { recursive: true });
   const old = new Date(Date.now() - 4 * 24 * 3600e3);
@@ -701,6 +712,9 @@ function hooks(expect: Expect, folder: string) {
     'HOOKS=/dev/null git --config-env core.hooksPath=HOOKS commit -m x',
     'node kuba done 12 --force',
     'node kuba/kuba.ts done 12',
+    'node kuba/index.js done 12',
+    'node kuba/ done 12',
+    'node --no-warnings kuba done 12',
     'echo $(date)#x && git push --force',
     'git status # note \\\ngit push --force',
     "echo \"$(bash <<'EOF'\ngit push --force\nEOF\n)\"",
@@ -772,6 +786,8 @@ function hooks(expect: Expect, folder: string) {
   expect('plan apply: a dependency on a task that does not exist stops the whole plan', missing.code === 1 && missing.text.includes('"T9"'));
   const cycle = applyPlan([{ id: 'T1', title: 'Home', lane: 'web', depends: ['T2'] }, { id: 'T2', title: 'API', lane: 'api', depends: ['T1'] }]);
   expect('plan apply: a dependency cycle stops the whole plan', cycle.code === 1 && cycle.text.includes('dependency cycle'));
+  const malformed = applyPlan([{ id: 'T1', title: 'Home', lane: 'web', depends: 3, paths: 'apps/web/**' }]);
+  expect('plan apply: a task with the wrong shape stops the plan before any issue exists', malformed.code === 1 && malformed.text.includes('depends must be a list') && malformed.text.includes('paths must be a list of text'));
 
   const beat = hook('heartbeat.ts', { cwd: repo, hook_event_name: 'PostToolUse' }, { KUBA_GH: path.join(KIT, 'kuba', 'test', 'noop.ts') });
   expect('heartbeat: returns at once and records the beat', beat.code === 0 && fs.existsSync(path.join(repo, '.kuba', 'hb', '12.json')));

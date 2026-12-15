@@ -11,7 +11,7 @@ disable-model-invocation: true
    * is a thin vertical slice that can be tested on its own
    * names the feature id, the screens and flow steps it implements, the contract shapes it uses, and the paths it touches
    * has numbered acceptance steps and the unit tests that prove them
-   Order the graph so that a walking skeleton comes first (project scaffold, CI check passing, deploy, app shell on mock data, `kind: skeleton`), then the demo path end to end, then the rest, then polish. Put real dependencies in `depends`; do not chain tasks that can run in parallel. Anything that needs hands, hardware or a login gets `kind: human`: the builder never takes those, and `node kuba next` offers them to people first.
+   Order the graph so that a walking skeleton comes first (project scaffold with kuba/ excluded from its tsconfig, linter and tests, CI check passing, deploy, app shell on mock data, `kind: skeleton`), then the demo path end to end, then the rest, then polish. Put real dependencies in `depends`; do not chain tasks that can run in parallel. Anything that needs hands, hardware or a login gets `kind: human`: the builder never takes those, and `node kuba next` offers them to people first.
 4. Write the graph to `.kuba/plan.json` in this shape:
    `{"tasks":[{"id":"T1","title":"...","lane":"web","feature":"F2","priority":0,"demo":true,"kind":"skeleton|build|contract|polish|cleanup|human","depends":["T0"],"paths":["apps/web/src/screens/home/**"],"objective":"...","acceptance":["..."],"tests":["..."],"screens":["docs/ui/home.html","docs/FLOWS.md#onboarding"],"outOfScope":"...","notes":"..."}]}`
    Cover every feature in docs/features.json; nothing in the spec should be left without a task.

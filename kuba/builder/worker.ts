@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { outcomeOf, type Agent, type Located, type RunOutcome } from '../core/agents.ts';
-import { readJSON, readText, staleFiles } from '../core/files.ts';
+import { readJSON, readText, removeFile, staleFiles } from '../core/files.ts';
 import { killTree, pidAlive, type Env } from '../core/proc.ts';
 import type { Task } from './state.ts';
 
@@ -49,7 +49,7 @@ export function stopWorker(task: Task): void {
 
 export function pruneLogs(folder: string, inUse: ReadonlySet<string>): number {
   const stale = staleFiles(folder, { keep: LOGS_KEPT, maxAgeMs: LOG_DAYS * 24 * 3600e3, matching: (name) => name.endsWith('.log') }).filter((file) => !inUse.has(file));
-  for (const file of stale) for (const suffix of ['', '.exit', '.alive']) fs.rmSync(`${file}${suffix}`, { force: true });
+  for (const file of stale) for (const suffix of ['', '.exit', '.alive']) removeFile(`${file}${suffix}`);
   return stale.length;
 }
 

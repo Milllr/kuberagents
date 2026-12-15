@@ -11,8 +11,8 @@
 ## Working a task
 
 1. `node hw next` (or `node hw new 12`) from the main checkout
-2. Read the plan, push back, approve. Claude posts it on the issue and builds.
-3. "use the reviewer agent", then `/ship` (it runs `node hw lint` and the check first)
+2. Read the plan, push back, approve. Your agent posts it on the issue and builds.
+3. Ask for a review (in Claude Code: "use the reviewer agent"), then `/ship` (it runs `node hw lint` and the check first)
 4. After it merges: `node hw done 12`, then `node hw next`
 
 ## Stopping
@@ -36,14 +36,16 @@ From a phone: add or remove `builder:paused` or `builder:stop` on the pinned `hw
 | Queue kicked your PR back | Same session: `/sync`, fix, `/ship` |
 | Need a file outside your lane | Stop and say so; or `/contract` for a shape |
 | The plan does not answer a question | Do not guess: `/grill-me <the question>` with whoever owns it |
-| Claude made a mistake you corrected | Make it a check: a ban in hw/config.json `rules.bans` or a test. If it cannot be checked, one line under Gotchas in CLAUDE.md |
+| An agent made a mistake you corrected | Make it a check: a ban in hw/config.json `rules.bans` or a test. If it cannot be checked, one line under Gotchas in AGENTS.md |
+| Not on Claude Code | `node hw setup --agent codex` (or any name from `node hw agents`). Slash commands become .claude/skills/<name>/SKILL.md |
 
 ## Useful commands
 
 * `node hw status` your worktrees, issues, PRs, main CI
 * `node hw build status` what the builder is doing (on its laptop)
 * `/standup` every 3 hours
-* `/usage` your plan limits
+* `/usage` your plan limits in Claude Code
+* `node hw agents` which agents are installed, and which one builds and reviews
 
 ## This project
 

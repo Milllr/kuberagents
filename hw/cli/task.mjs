@@ -1,12 +1,14 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { locateClaude } from '../core/claude.mjs';
+import { chooseAgent, installHint, locateAgent, resolveAgent } from '../core/agents.mjs';
 import { loadConfig } from '../core/config.mjs';
 import { EXIT, HwError, fail, usage } from '../core/errors.mjs';
 import { readText } from '../core/files.mjs';
 import { baseRef, commitAll, currentBranch, defaultBranch, fetchOrigin, git, isDefaultBranch, issueFromBranch, mergeBase, pushBranch } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
+import { installGuards, withoutAttribution } from '../core/guards.mjs';
+import { claimBeat, sendBeat } from '../core/heartbeat.mjs';
 import { laneFromBranch, laneNames, loadLanes } from '../core/lanes.mjs';
 import { launchSpec, runShell } from '../core/proc.mjs';
 import { describeLint, lintRepository } from '../core/rules.mjs';
@@ -25,15 +27,66 @@ function planModePrompt(issue, lane) {
   ].join(' ');
 }
 
-function openClaude(root, worktreeName, { lane, issue }) {
-  const claude = locateClaude() ?? fail('Claude Code is not on PATH. Install it, then run node hw setup.');
-  const spec = launchSpec(claude.file, [...claude.prefix, '--worktree', worktreeName, '--permission-mode', 'plan', planModePrompt(issue, lane)]);
-  say(`\nOpening Claude in ${worktreeName} (plan mode) ...\n`);
-  const opened = spawnSync(spec.command, spec.args, { cwd: root, stdio: 'inherit', windowsVerbatimArguments: spec.verbatim, env: { ...process.env, HW_LANE: lane, HW_ISSUE: String(issue) } });
-  return opened.status ?? EXIT.ok;
+const SESSION_BEAT_MS = 60_000;
+
+function worktreeFingerprint(worktree) {
+  const head = git(['rev-parse', 'HEAD'], { cwd: worktree }).out;
+  const changed = git(['status', '--porcelain', '-z'], { cwd: worktree }).out.split('\0').filter(Boolean);
+  const stamps = changed.map((entry) => {
+    try {
+      return `${entry}:${fs.statSync(path.join(worktree, entry.slice(3))).mtimeMs}`;
+    } catch {
+      return entry;
+    }
+  });
+  return [head, ...stamps].join('\n');
 }
 
-function openTask({ root, github, number, lane, force, launchClaude }) {
+function watchSession(spec, { cwd, env, root, worktree, issue }) {
+  const checkpointMinutes = loadConfig(root).builder.checkpointMinutes;
+  let last = worktreeFingerprint(worktree);
+  return new Promise((resolve) => {
+    const child = spawn(spec.command, spec.args, { cwd, env, stdio: 'inherit', windowsVerbatimArguments: spec.verbatim });
+    const stay = () => {};
+    process.on('SIGINT', stay);
+    const timer = setInterval(() => {
+      const now = worktreeFingerprint(worktree);
+      if (now === last) return;
+      last = now;
+      const due = claimBeat(root, issue, checkpointMinutes);
+      if (due) sendBeat({ main: root, cwd: worktree, issue, checkpoint: due.checkpoint });
+    }, SESSION_BEAT_MS);
+    const finish = (code) => {
+      clearInterval(timer);
+      process.off('SIGINT', stay);
+      resolve(code);
+    };
+    child.on('error', (error) => {
+      bad(`could not start the agent: ${error.message}`);
+      finish(EXIT.failed);
+    });
+    child.on('exit', (code) => finish(code ?? EXIT.ok));
+  });
+}
+
+function openAgent(root, worktree, { lane, issue, agentId }) {
+  const config = loadConfig(root);
+  const agent = resolveAgent(agentId, config) ?? fail(`"${agentId}" is not a known agent. Run node hw agents to see them.`);
+  const located = locateAgent(agent) ?? fail(`${agent.name} is not on PATH. Install it: ${installHint(agent)}`);
+  const prompt = planModePrompt(issue, lane);
+  const { cwd, args } = agent.interactive({ prompt, root, worktree: worktree.path, name: worktree.name });
+  const spec = launchSpec(located.file, [...located.prefix, ...args]);
+  say(`\nOpening ${agent.name} in ${worktree.name}, plan first ...\n`);
+  if (!args.includes(prompt)) say(`Send this as your first message:\n\n${prompt}\n`);
+  const env = { ...process.env, HW_LANE: lane, HW_ISSUE: String(issue) };
+  if (agent.hooks) {
+    const opened = spawnSync(spec.command, spec.args, { cwd, stdio: 'inherit', windowsVerbatimArguments: spec.verbatim, env });
+    return opened.status ?? EXIT.ok;
+  }
+  return watchSession(spec, { cwd, env, root, worktree: worktree.path, issue });
+}
+
+function openTask({ root, github, number, lane, force, agent }) {
   const issue = github.issue(number) ?? fail(`could not read issue #${number}`);
   if (issue.state !== 'OPEN') fail(`issue #${number} is ${issue.state.toLowerCase()}`);
   const meta = issueMeta(issue);
@@ -52,6 +105,8 @@ function openTask({ root, github, number, lane, force, launchClaude }) {
   ok(`issue #${number} claimed`);
   say('Fetching origin ...');
   const config = loadConfig(root);
+  const guards = installGuards(root);
+  if (guards.note) warn(guards.note);
   const worktree = openTaskWorktree({ root, config, lane: laneName, issue: number, title: meta.title });
   if (!worktree.ok) {
     github.editIssue(number, { add: [STATUS.todo], remove: [STATUS.doing], unassign: ['@me'] });
@@ -66,15 +121,20 @@ function openTask({ root, github, number, lane, force, launchClaude }) {
     if (runShell(config.setup, { cwd: worktree.path, inherit: true }).ok) ok('setup');
     else bad('setup failed; the agent can retry it with node hw run setup');
   }
-  if (!launchClaude) {
-    say(`\nWorktree ready: ${worktree.path}\nStart Claude there with: claude --worktree ${worktree.name}`);
+  if (!agent) {
+    say(`\nWorktree ready: ${worktree.path}\nStart your agent there. With Claude Code: claude --worktree ${worktree.name}`);
     return EXIT.ok;
   }
-  return openClaude(root, worktree.name, { lane: laneName, issue: number });
+  return openAgent(root, worktree, { lane: laneName, issue: number, agentId: agent });
+}
+
+function agentChoice(root, values) {
+  if (values['no-agent'] || values['no-claude']) return null;
+  return chooseAgent(root, loadConfig(root), values.agent);
 }
 
 function pullRequestBody(root, issue) {
-  const written = readText(path.join(root, '.hw', 'pr-body.md'));
+  const written = withoutAttribution(readText(path.join(root, '.hw', 'pr-body.md')));
   const closes = issue && !new RegExp(`(close[sd]?|fix(e[sd])?|resolve[sd]?) #${issue}\\b`, 'i').test(written) ? `Closes #${issue}\n\n` : '';
   return `${closes}${written}`.trim() || 'No description.';
 }
@@ -92,25 +152,27 @@ function passesGates(root, config, { skipCheck }) {
   return false;
 }
 
+const AGENT_OPTIONS = { agent: { type: 'string' }, 'no-agent': { type: 'boolean' }, 'no-claude': { type: 'boolean' } };
+
 export const newTask = {
   name: 'new',
-  usage: 'new <issue> [--lane <lane>] [--force] [--no-claude]',
-  summary: 'claim an issue, give it a worktree off main and open Claude in plan mode',
+  usage: 'new <issue> [--lane <lane>] [--force] [--agent <name>] [--no-agent]',
+  summary: 'claim an issue, give it a worktree off main and open your AI agent to plan it',
   group: 'Work on a task',
-  options: { lane: { type: 'string' }, force: { type: 'boolean' }, 'no-claude': { type: 'boolean' } },
+  options: { lane: { type: 'string' }, force: { type: 'boolean' }, ...AGENT_OPTIONS },
   run({ positionals: [issue], values }) {
     if (!/^\d+$/.test(issue ?? '')) usage(this.usage);
     const root = catchUp(mainRoot());
-    return openTask({ root, github: new GitHub({ cwd: root }), number: Number(issue), lane: values.lane, force: values.force, launchClaude: !values['no-claude'] });
+    return openTask({ root, github: new GitHub({ cwd: root }), number: Number(issue), lane: values.lane, force: values.force, agent: agentChoice(root, values) });
   },
 };
 
 export const next = {
   name: 'next',
-  usage: 'next [--lane <lane>] [--code] [--no-claude]',
+  usage: 'next [--lane <lane>] [--code] [--agent <name>] [--no-agent]',
   summary: 'claim the best ready task and open it; tasks that need a person come first',
   group: 'Work on a task',
-  options: { lane: { type: 'string' }, code: { type: 'boolean' }, 'no-claude': { type: 'boolean' } },
+  options: { lane: { type: 'string' }, code: { type: 'boolean' }, ...AGENT_OPTIONS },
   run({ values }) {
     const root = catchUp(mainRoot());
     const github = new GitHub({ cwd: root });
@@ -124,7 +186,7 @@ export const next = {
     for (const meta of candidates) {
       say(`Next up: #${meta.number} ${meta.title} [${meta.lane}]`);
       try {
-        return openTask({ root, github, number: meta.number, force: false, launchClaude: !values['no-claude'] });
+        return openTask({ root, github, number: meta.number, force: false, agent: agentChoice(root, values) });
       } catch (error) {
         if (!(error instanceof ClaimLost)) throw error;
         say(`${error.message}; trying the next one.`);
@@ -152,7 +214,7 @@ export const sync = {
       return EXIT.ok;
     }
     const conflicts = git(['diff', '--name-only', '--diff-filter=U'], { cwd: root }).out;
-    say(`Rebase stopped on conflicts:\n${conflicts}\nAsk Claude to run /sync to resolve them, or run git rebase --abort.`);
+    say(`Rebase stopped on conflicts:\n${conflicts}\nAsk your agent to resolve them with .claude/skills/sync/SKILL.md (/sync in Claude Code), or run git rebase --abort.`);
     return EXIT.failed;
   },
 };

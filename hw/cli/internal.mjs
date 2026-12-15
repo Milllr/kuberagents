@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import { EXIT } from '../core/errors.mjs';
 import { checkpoint } from '../core/git.mjs';
+import { commitMessage, preCommit, prePush } from '../core/guards.mjs';
 import { GitHub } from '../core/github.mjs';
 import { MARKERS, STATUS, labelNames } from '../core/tasks.mjs';
 import { Workspace } from '../core/workspace.mjs';
@@ -41,5 +43,26 @@ export const stall = {
     github.editIssue(issue, { add: [STATUS.stalled], remove: [STATUS.doing] });
     github.comment(issue, `${MARKERS.stalled}\nThe session working on this stopped (${values.reason ?? 'unknown'}). The builder takes it over in a few minutes unless someone runs node hw keep ${issue}.`);
     return EXIT.ok;
+  },
+};
+
+const GIT_HOOK_CHECKS = {
+  'pre-commit': () => preCommit(process.cwd()),
+  'commit-msg': (file) => commitMessage(process.cwd(), file),
+  'pre-push': () => prePush(process.cwd(), fs.readFileSync(0, 'utf8')),
+};
+
+export const githook = {
+  name: 'githook',
+  usage: 'githook <pre-commit|commit-msg|pre-push> [file]',
+  summary: 'the team git rules, run by the git hooks in hw/githooks',
+  hidden: true,
+  run({ positionals: [name, file] }) {
+    const check = GIT_HOOK_CHECKS[name];
+    if (!check) return EXIT.ok;
+    const verdict = check(file);
+    if (verdict.ok) return EXIT.ok;
+    process.stderr.write(`${verdict.message}\n`);
+    return EXIT.failed;
   },
 };

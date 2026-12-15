@@ -23,7 +23,7 @@ const PUSH_EVERYTHING = ['--all', '--mirror', '--branches', '--prune'];
 const FORCE_CLUSTER = /^-[A-Za-z]*[df][A-Za-z]*$/;
 const CONFIG_READS = /^(?:--get|--get-all|--get-regexp|--list|-l|get|list)$/;
 const MAX_DEPTH = 4;
-const RULES = ' (team git rules in CLAUDE.md)';
+const RULES = ' (team git rules in AGENTS.md)';
 
 const BASH = { escape: '\\', doubleQuoteEscapes: '$`"\\\n', substitution: /\$\(([^()]*)\)|`([^`]*)`/, subshells: true };
 const POWERSHELL = { escape: '`', doubleQuoteEscapes: null, substitution: /\$\(([^()]*)\)/, blockComments: true };

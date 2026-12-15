@@ -27,5 +27,5 @@ On a 0 to 1 project there is no code to read yet, so the only source of truth is
    * **docs/FLOWS.md**: each user flow as numbered steps naming the screen and the data at every step, including the demo flow.
    * **docs/ARCHITECTURE.md**: stack and why, components, data flow, and lanes that split the work so lanes rarely touch the same files.
 4. Propose hw/lanes.json (folders per lane) and hw/config.json (setup, check, quickCheck, format, dev, builder settings, and `rules.bans`) for the stack. Bans are patterns this stack should not use, each with the fix in its message, for example `{"pattern": "\\buseEffect\\(", "files": ["apps/web/**"], "message": "derive the value during render or use a query hook"}`. Ban what needs judgment to use well, so agents never have to judge it. Show both files and wait for approval before writing.
-5. Fill the project name, event and one line pitch at the top of CLAUDE.md.
+5. Fill the project name, event and one line pitch at the top of AGENTS.md.
 6. Summarize the plan in ten lines. When we approve, commit, ship it with /ship, and run `node hw phase plan`. It refuses while docs/SPEC.md has open questions or a feature has no acceptance steps or tests: settle each one with us, then run it again. The next step is /plan.

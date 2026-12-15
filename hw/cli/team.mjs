@@ -118,7 +118,7 @@ export const lanes = {
 export const brief = {
   name: 'brief',
   usage: 'brief',
-  summary: 'print the session brief Claude gets in this checkout',
+  summary: 'print the session brief: your lane, the paths you own and what changed (any agent starts here)',
   group: 'See the team',
   run() {
     const result = spawnSync(process.execPath, [SESSION_BRIEF], { input: JSON.stringify({ cwd: process.cwd() }), encoding: 'utf8' });

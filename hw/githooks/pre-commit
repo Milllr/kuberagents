@@ -1,0 +1,4 @@
+#!/bin/sh
+node "$(dirname "$0")/../hw.mjs" githook pre-commit || exit $?
+own="$(git rev-parse --git-common-dir)/hooks/pre-commit"
+if [ -x "$own" ]; then exec "$own" "$@"; fi

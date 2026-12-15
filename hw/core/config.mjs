@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { agentProblems } from './agents.mjs';
 import { readSettingsJSON } from './files.mjs';
 
 export const COMMAND_KEYS = ['setup', 'check', 'quickCheck', 'dev'];
@@ -14,6 +15,8 @@ const BUILDER_DEFAULTS = Object.freeze({
   auditMaxIssues: 12,
   completeAfterCleanAudits: 2,
   pollSeconds: 45,
+  agent: 'claude',
+  reviewAgent: '',
   model: '',
   reviewModel: '',
   permissionMode: 'auto',
@@ -30,7 +33,7 @@ export const RULE_DEFAULTS = Object.freeze({
   bans: [],
 });
 
-const TOP_DEFAULTS = Object.freeze({ setup: '', check: '', quickCheck: '', format: '', dev: '', devPortBase: 3000 });
+const TOP_DEFAULTS = Object.freeze({ setup: '', check: '', quickCheck: '', format: '', dev: '', devPortBase: 3000, agents: {} });
 
 export function configFile(root) {
   return path.join(root, 'hw', 'config.json');
@@ -77,6 +80,7 @@ export function configProblems(config, lanes) {
   if (!['auto', 'acceptEdits', 'dontAsk', 'bypassPermissions'].includes(config.builder.permissionMode)) {
     problems.push('hw/config.json: builder.permissionMode must be auto, acceptEdits, dontAsk or bypassPermissions');
   }
+  problems.push(...agentProblems(config));
   if (typeof config.rules.comments !== 'boolean') problems.push('hw/config.json: rules.comments must be true or false');
   if (!isTextList(config.rules.allowComments)) problems.push('hw/config.json: rules.allowComments must be a list of patterns');
   if (!isTextList(config.rules.ignore)) problems.push('hw/config.json: rules.ignore must be a list of globs');

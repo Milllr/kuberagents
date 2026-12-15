@@ -39,10 +39,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const KIT_ENTRIES = ['hw', '.claude', '.gitignore', '.gitattributes', '.worktreeinclude', 'CLAUDE.md'];
+const KIT_ENTRIES = ['hw', '.claude', '.gemini', '.qwen', '.gitignore', '.gitattributes', '.worktreeinclude', 'AGENTS.md', 'CLAUDE.md'];
 const LOCAL_STATE = new Set(['.hw', 'worktrees', 'node_modules', 'settings.local.json']);
 
-function seedRepository(folder) {
+const CUSTOM_AGENT = { command: 'mine', args: ['run', '{prompt}'], newSession: ['--new', '{session}'], resume: ['--session', '{session}'], output: 'plain' };
+
+function seedRepository(folder, agent) {
   const origin = path.join(folder, 'origin.git');
   const main = path.join(folder, 'main');
   git(['init', '-q', '--bare', '-b', 'main', origin]);
@@ -57,7 +59,8 @@ function seedRepository(folder) {
   const configFile = path.join(main, 'hw', 'config.json');
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   const builder = { ...config.builder, workers: 4, perLane: 1, idleAuditMinutes: 0, keepAwake: false, maxAttempts: 4 };
-  fs.writeFileSync(configFile, JSON.stringify({ ...config, setup: '', check: 'node --version', quickCheck: '', format: '', dev: '', builder }, null, 2));
+  const agents = agent === 'mine' ? { mine: CUSTOM_AGENT } : {};
+  fs.writeFileSync(configFile, JSON.stringify({ ...config, setup: '', check: 'node --version', quickCheck: '', format: '', dev: '', builder, agents }, null, 2));
   git(['config', 'user.email', 'sim@example.com'], main);
   git(['config', 'user.name', 'sim'], main);
   git(['add', '-A'], main);
@@ -67,9 +70,28 @@ function seedRepository(folder) {
   return { origin, main };
 }
 
+async function holding(file, work) {
+  for (let attempt = 0; attempt < 2000; attempt++) {
+    try {
+      fs.mkdirSync(`${file}.lock`);
+      break;
+    } catch {
+      await sleep(5);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    fs.rmSync(`${file}.lock`, { recursive: true, force: true });
+  }
+}
+
 function fakeGitHub(file, origin) {
-  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
-  const write = (database) => fs.writeFileSync(file, JSON.stringify(database, null, 2));
+  const load = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const write = (database) => {
+    fs.writeFileSync(`${file}.next`, JSON.stringify(database, null, 2));
+    fs.renameSync(`${file}.next`, file);
+  };
   write({
     me: 'miller',
     origin,
@@ -84,17 +106,27 @@ function fakeGitHub(file, origin) {
     reruns: [],
   });
   return {
-    read,
-    edit(change) {
-      const database = read();
-      change(database);
-      write(database);
-    },
+    read: () => holding(file, load),
+    edit: (change) =>
+      holding(file, () => {
+        const database = load();
+        change(database);
+        write(database);
+      }),
   };
 }
 
-export async function simulate() {
+function commitMessages(repository, branch) {
+  try {
+    return git(['--git-dir', repository, 'log', '--format=%B', `main..${branch}`], path.dirname(repository));
+  } catch {
+    return '';
+  }
+}
+
+export async function simulate({ agent = 'claude', reviewAgent = '' } = {}) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-sim-'));
+  console.log(`  agent: ${agent}${reviewAgent ? `, reviews by ${reviewAgent}` : ''}`);
   const results = [];
   const check = (label, passed) => {
     results.push(Boolean(passed));
@@ -102,14 +134,14 @@ export async function simulate() {
   };
   const flag = (name, value = '1') => fs.writeFileSync(path.join(folder, `${name}.flag`), value);
   const clearFlag = (name) => fs.rmSync(path.join(folder, `${name}.flag`), { force: true });
-  const calls = () => fs.readFileSync(path.join(folder, 'claude-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const calls = () => fs.readFileSync(path.join(folder, 'agent-calls.jsonl'), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
   try {
-    const { origin, main } = seedRepository(folder);
+    const { origin, main } = seedRepository(folder, agent);
     const github = fakeGitHub(path.join(folder, 'db.json'), origin);
     Object.assign(process.env, {
       HW_FAKE_DB: path.join(folder, 'db.json'),
       HW_GH: path.join(KIT, 'hw', 'test', 'fake-gh.mjs'),
-      HW_CLAUDE: path.join(KIT, 'hw', 'test', 'fake-claude.mjs'),
+      HW_FAKE_AGENT: path.join(KIT, 'hw', 'test', 'fake-agent.mjs'),
       GIT_AUTHOR_NAME: 'sim',
       GIT_COMMITTER_NAME: 'sim',
       GIT_AUTHOR_EMAIL: 'sim@example.com',
@@ -119,7 +151,7 @@ export async function simulate() {
     fs.mkdirSync(path.join(main, '.hw'), { recursive: true });
     fs.writeFileSync(path.join(main, '.hw', 'plan.json'), JSON.stringify(PLAN));
     execFileSync(process.execPath, [path.join(main, 'hw', 'hw.mjs'), 'plan', 'apply', '.hw/plan.json'], { cwd: main, stdio: 'ignore' });
-    let database = github.read();
+    let database = await github.read();
     check('plan apply created 6 issues in dependency order', database.issues.length === 7 && database.issues[1].title.startsWith('Skeleton'));
     const issueTitled = (title) => database.issues.find((issue) => issue.title === title);
     const suggestions = issueTitled('Smart suggestions');
@@ -127,20 +159,20 @@ export async function simulate() {
     const settings = issueTitled('Settings screen');
     const about = issueTitled('About page');
 
-    github.edit((data) => {
+    await github.edit((data) => {
       const silent = data.issues.find((issue) => issue.number === settings.number);
       Object.assign(silent, { labels: silent.labels.filter((label) => label !== 'status:todo').concat('status:doing'), assignees: ['teammate'], updatedAt: TWO_HOURS_AGO() });
       data.issueSeq += 1;
       data.issues.push({ number: data.issueSeq, title: 'Search box', body: '<!-- hw\nlane: ai\npriority: 2\nkind: build\n-->', labels: ['lane:ai', 'builder', 'status:doing'], assignees: ['oldbot'], state: 'OPEN', updatedAt: TWO_HOURS_AGO() });
       data.race = { issue: about.number, login: 'cole' };
     });
-    const orphan = github.read().issueSeq;
+    const orphan = (await github.read()).issueSeq;
     flag('comment', '3');
     flag('cibroken', '4');
     flag('ciflaky', '5');
 
     const { Builder } = await import('../builder/builder.mjs');
-    let builder = new Builder(main, {});
+    let builder = new Builder(main, { agent, reviewAgent });
     const cycle = async (count = 1) => {
       let outcome;
       for (let index = 0; index < count; index++) {
@@ -153,24 +185,29 @@ export async function simulate() {
     flag('slow', '4000');
     await cycle();
     const started = Object.values(builder.state.tasks);
+    const called = () => new Set(calls().map((call) => call.issue));
+    for (let waited = 0; waited < 50 && started.some((task) => !called().has(String(task.issue))); waited++) await sleep(100);
+    await sleep(300);
     const startedIssue = (number) => started.find((task) => task.issue === number);
     check('builder started the skeleton and took over a silent teammate and a dead builder', startedIssue(2) && startedIssue(settings.number)?.takeover && startedIssue(orphan)?.takeover);
-    database = github.read();
+    database = await github.read();
     const announced = (number, text) => database.comments.some((comment) => comment.issue === number && comment.body.includes(text));
     check('each takeover was announced with its reason', announced(settings.number, 'no heartbeat for') && announced(orphan, 'the builder that had it went quiet'));
     check('one task per lane at a time (perLane 1), even with a worker free', started.length === 3 && new Set(started.map((task) => task.lane)).size === 3 && !startedIssue(about.number));
-    github.edit((data) => data.issues[0].labels.push('builder:stop'));
+    await github.edit((data) => data.issues[0].labels.push('builder:stop'));
     await cycle();
     const kept = Object.values(builder.state.tasks);
     check('the stop label stopped every worker and kept their tasks', kept.length === 3 && kept.every((task) => !task.pid));
     const interrupted = kept.map((task) => ({ issue: String(task.issue), session: task.sessionId }));
     clearFlag('slow');
-    github.edit((data) => (data.issues[0].labels = data.issues[0].labels.filter((label) => label !== 'builder:stop')));
+    await github.edit((data) => (data.issues[0].labels = data.issues[0].labels.filter((label) => label !== 'builder:stop')));
 
-    builder = new Builder(main, {});
+    builder = new Builder(main, { agent, reviewAgent });
     await cycle(6);
-    const resumedOwnSession = ({ issue, session }) => session && calls().some((call) => call.kind === 'build' && call.issue === issue && call.resumed === session);
-    check('after a restart every interrupted task resumed its own Claude session', interrupted.every(resumedOwnSession));
+    const sameSession = (call, session) => call.resumed === session || (agent === 'aider' && call.resumed === 'history');
+    const resumedOwnSession = ({ issue, session }) => session && calls().some((call) => call.kind === 'build' && call.issue === issue && sameSession(call, session));
+    const namesSessionAtTheEnd = agent === 'droid';
+    check('after a restart every interrupted task resumed its own agent session', namesSessionAtTheEnd || interrupted.every(resumedOwnSession));
     check('the first review found a problem and the resumed session fixed it', calls().filter((call) => call.kind === 'review').length >= 2 && calls().some((call) => call.kind === 'build' && call.resume));
 
     let stoppedOnLimit = false;
@@ -178,18 +215,18 @@ export async function simulate() {
       if (Object.values(builder.state.tasks).some((task) => !task.pid)) flag('ratelimit');
       stoppedOnLimit = (await cycle()) === 'stopped';
     }
-    database = github.read();
+    database = await github.read();
     check('a usage limit stopped the builder with builder:stop', stoppedOnLimit && database.issues[0].labels.includes('builder:stop'));
     check('the usage limit note mentions the owner', database.comments.some((comment) => comment.issue === 1 && comment.body.includes('@miller') && comment.body.includes('usage limit')));
     clearFlag('ratelimit');
-    github.edit((data) => (data.issues[0].labels = data.issues[0].labels.filter((label) => label !== 'builder:stop')));
+    await github.edit((data) => (data.issues[0].labels = data.issues[0].labels.filter((label) => label !== 'builder:stop')));
 
     let complete = false;
     let stoppedAfterRetry = false;
     for (let index = 0; index < 400 && !complete; index++) {
       for (const task of Object.values(builder.state.tasks)) if (task.retryAt) task.retryAt = Date.now() - 1;
       if (index === 2) flag('retry');
-      github.edit((data) => {
+      await github.edit((data) => {
         const raced = data.issues.find((issue) => issue.number === about.number);
         if (data.race.done && raced.state === 'OPEN') raced.state = 'CLOSED';
       });
@@ -200,7 +237,7 @@ export async function simulate() {
         complete = true;
       }
     }
-    database = github.read();
+    database = await github.read();
     const raced = database.issues.find((issue) => issue.number === about.number);
     check('a transient rate limit retry did not stop the builder', calls().some((call) => call.retried) && !stoppedAfterRetry);
     check('a lost claim race left the issue to whoever claimed it first', database.race.done && raced.assignees.join() === 'cole' && !raced.labels.includes('builder') && calls().every((call) => call.issue !== String(about.number)));
@@ -221,6 +258,14 @@ export async function simulate() {
     check('the control issue is marked phase:done', database.issues[0].labels.includes('phase:done'));
     const worktrees = path.join(main, '.claude', 'worktrees');
     check('no worktrees were left behind', !fs.existsSync(worktrees) || fs.readdirSync(worktrees).length === 0);
+    const shippedText = [...database.merged.map((branch) => commitMessages(origin, branch)), ...database.prs.map((pull) => pull.body)].join('\n');
+    const credited = shippedText.split('\n').filter((line) => /co-authored-by|generated with|noreply@anthropic/i.test(line));
+    if (credited.length) console.log(credited.slice(0, 5).join('\n'));
+    check('no AI credit line reached a commit or a pull request', database.merged.length > 0 && credited.length === 0);
+    check("a reviewer's stray file never shipped", database.merged.every((branch) => fileOnBranch(origin, branch, 'review-scratch.txt') === null));
+    const expected = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode', copilot: 'GitHub Copilot CLI', aider: 'Aider', mine: 'mine' }[reviewAgent || agent];
+    check('the status board names the agents doing the work', database.comments.some((comment) => comment.issue === 1 && comment.body.includes('Agent: ') && (!expected || comment.body.includes(expected))));
+    check('every run went to the chosen agents, reviews and audits to the reviewer', calls().every((call) => call.agent === (['review', 'audit'].includes(call.kind) ? reviewAgent || agent : agent)));
   } catch (error) {
     check(`the simulation ran without crashing (${error.message})`, false);
   } finally {

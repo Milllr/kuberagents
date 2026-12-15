@@ -24,6 +24,7 @@
   },
   "shared": [
     "CLAUDE.md",
+    "AGENTS.md",
     "docs/DECISIONS.md",
     "docs/notes/**",
     "scratch/**",
@@ -39,6 +40,8 @@
     "contracts/**",
     "hw/**",
     ".claude/**",
+    ".qwen/**",
+    ".gemini/**",
     ".github/**",
     "docs/SPEC.md",
     "docs/ARCHITECTURE.md",

@@ -1,19 +1,19 @@
 import { build } from './build.mjs';
 import { check, lanecheck, lint, runCommand } from './checks.mjs';
-import { heartbeat, stall } from './internal.mjs';
+import { githook, heartbeat, stall } from './internal.mjs';
 import { adopt, init, labels } from './repo.mjs';
-import { selftest, setup, simulate } from './machine.mjs';
+import { agents, selftest, setup, simulate } from './machine.mjs';
 import { plan } from './plan.mjs';
 import { done, keep, newTask, next, release, ship, status, sync } from './task.mjs';
 import { brief, lanes, pause, phase, resume, standup } from './team.mjs';
 
 const ORDERED = [
-  setup, selftest, simulate, init, adopt, labels,
+  setup, agents, selftest, simulate, init, adopt, labels,
   phase, plan, build, pause, resume,
   next, newTask, sync, ship, done, release, keep,
   status, standup, lanes, brief,
   lint, lanecheck, runCommand, check,
-  heartbeat, stall,
+  heartbeat, stall, githook,
 ];
 
 const USAGE_WIDTH = 30;

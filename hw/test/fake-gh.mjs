@@ -3,7 +3,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const DATABASE = process.env.HW_FAKE_DB;
+const LOCK = `${DATABASE}.lock`;
+const STALE_LOCK_MS = 15_000;
 const args = process.argv.slice(2);
+
+function holdDatabase() {
+  for (;;) {
+    try {
+      fs.mkdirSync(LOCK);
+      process.on('exit', () => fs.rmSync(LOCK, { recursive: true, force: true }));
+      return;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(LOCK).mtimeMs > STALE_LOCK_MS) fs.rmSync(LOCK, { recursive: true, force: true });
+      } catch {
+        continue;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+}
+
+holdDatabase();
 const database = JSON.parse(fs.readFileSync(DATABASE, 'utf8'));
 const now = () => new Date().toISOString();
 const stdin = () => fs.readFileSync(0, 'utf8');
@@ -15,7 +36,10 @@ const every = (name) => args.flatMap((arg, index) => (arg === name ? [args[index
 const print = (value) => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value));
 const fields = (record, names) => Object.fromEntries((names ?? '').split(',').filter(Boolean).map((name) => [name, record[name]]));
 const shown = (issue) => ({ ...issue, labels: issue.labels.map((name) => ({ name })), assignees: issue.assignees.map((login) => ({ login })) });
-const save = () => fs.writeFileSync(DATABASE, JSON.stringify(database, null, 2));
+const save = () => {
+  fs.writeFileSync(`${DATABASE}.next`, JSON.stringify(database, null, 2));
+  fs.renameSync(`${DATABASE}.next`, DATABASE);
+};
 const findIssue = (number) => database.issues.find((issue) => issue.number === Number(number));
 const bodyFrom = () => (option('--body-file') === '-' ? stdin() : (option('--body') ?? ''));
 const login = (who) => (who === '@me' ? database.me : who);

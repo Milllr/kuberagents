@@ -26,8 +26,22 @@ const finish = (code) => {
   }
 };
 
+const recordExit = (record) => {
+  try {
+    fs.writeFileSync(`${logFile}.exit`, JSON.stringify(record));
+  } catch {
+    return;
+  }
+};
+
 const output = fs.openSync(logFile, 'a');
 const launch = launchSpec(file, args);
 const child = spawn(launch.command, launch.args, { stdio: ['inherit', output, output], windowsHide: true, windowsVerbatimArguments: launch.verbatim });
-child.on('error', () => finish(1));
-child.on('exit', (code) => finish(code));
+child.on('error', (error) => {
+  recordExit({ code: 127, signal: null, error: error.message });
+  finish(1);
+});
+child.on('exit', (code, signal) => {
+  recordExit({ code, signal });
+  finish(code);
+});

@@ -7,17 +7,20 @@ import { Builder } from '../builder/builder.mjs';
 import { conflictPrompt } from '../builder/prompts.mjs';
 import { summarizeRun, workerAlive } from '../builder/worker.mjs';
 import { COMMANDS } from '../cli/commands.mjs';
+import { BUILT_IN_AGENTS, READ_PROMPT_FILE, SCHEMA_FILE, agentProblems, chooseAgent, outcomeOf, resolveAgent, runArgs, stageRun, strictSchema, verdictFrom } from '../core/agents.mjs';
 import { findComments, isDirective, isGenerated, languageOf } from '../core/comments.mjs';
 import { RULE_DEFAULTS, configProblems, loadConfig } from '../core/config.mjs';
 import { copyTree } from '../core/files.mjs';
-import { commitAll } from '../core/git.mjs';
+import { commitAll, restoreSnapshot, snapshot } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
+import { withoutAttribution, withoutDashes } from '../core/guards.mjs';
 import { globToRegExp, laneDecision, loadLanes } from '../core/lanes.mjs';
 import { IS_WINDOWS, batchCommandLine, launchSpec, run, versionAtLeast } from '../core/proc.mjs';
 import { addedLines, checkSource, lintRepository } from '../core/rules.mjs';
 import { loadFeatures, openQuestions, readinessProblems, specProblems, uncoveredFeatures } from '../core/spec.mjs';
 import { startable, takeovers } from '../core/schedule.mjs';
 import { formatHwBlock, issueMeta, parseHwBlock } from '../core/tasks.mjs';
+import { AUDIT_SCHEMA, REVIEW_SCHEMA } from '../builder/schemas.mjs';
 
 const KIT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const LANES = JSON.parse(fs.readFileSync(path.join(KIT, 'hw', 'test', 'fixture-lanes.json'), 'utf8'));
@@ -83,14 +86,15 @@ function runSummaries(expect, folder) {
   const retry = { type: 'system', subtype: 'api_retry', error: 'rate_limit', session_id: 's1' };
   const finished = (extra) => ({ type: 'result', subtype: 'success', is_error: false, session_id: 's1', ...extra });
   const failed = (text) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, result: text, session_id: 's1' });
-  const outcome = (name, events) => summarizeRun(write(name, events)).outcome;
+  const claude = resolveAgent('claude', {});
+  const outcome = (name, events) => summarizeRun(write(name, events), claude).outcome;
   expect('a run that retried a 429 and then succeeded is a success, not a usage limit', outcome('retry-ok', [init, retry, finished()]) === 'success');
   expect('a run that ran out of 429 retries stops the builder as a usage limit', outcome('retry-out', [init, retry, failed('API Error: 429')]) === 'limited');
   expect('a usage limit message stops the builder', outcome('limit', [init, failed('Claude usage limit reached. Your limit will reset at 3am.')]) === 'limited');
   expect('a sign in error stops the builder instead of retrying', outcome('auth', [init, failed("Authentication error: Claude Code isn't signed in")]) === 'account');
   expect('a worker that started outside the configured permission mode is caught', outcome('mode', [{ ...init, permissionMode: 'default' }, finished()]) === 'wrong-mode');
   expect('a worker with no output never started', outcome('empty', []) === 'not-started');
-  const cut = summarizeRun(write('cut', [init]));
+  const cut = summarizeRun(write('cut', [init]), claude);
   expect('a worker cut off before its result is interrupted and keeps its session', cut.outcome === 'interrupted' && cut.sessionId === 's1');
   expect('any other error is retried later', outcome('other', [init, failed('Overloaded')]) === 'error');
   expect('a 429 that recovered does not turn a later error into a usage limit', outcome('recovered', [init, retry, { type: 'assistant', session_id: 's1' }, failed('Overloaded')]) === 'error');
@@ -101,6 +105,143 @@ function runSummaries(expect, folder) {
   const stale = new Date(Date.now() - 5 * MINUTE);
   fs.utimesSync(`${log}.alive`, stale, stale);
   expect('a worker counts as alive while its heartbeat file is fresh, and dead once it goes stale', fresh && !workerAlive(task));
+}
+
+const lines = (...events) => events.map((event) => (typeof event === 'string' ? event : JSON.stringify(event))).join('\n');
+
+function agentAdapters(expect, folder) {
+  const options = { model: 'm1', session: 's9', mode: 'auto', schema: REVIEW_SCHEMA, schemaFile: SCHEMA_FILE, gitDir: '/repo/.git', cwd: folder };
+  const strings = (list) => Array.isArray(list) && list.every((entry) => typeof entry === 'string' && entry.length > 0);
+  const located = { file: 'agent', prefix: [] };
+  const everyShape = BUILT_IN_AGENTS.every((id) => {
+    const agent = resolveAgent(id, {});
+    const shell = agent.interactive({ prompt: 'plan it', root: folder, worktree: folder, name: 'web_1_x' });
+    return [runArgs(agent, located, options), runArgs(agent, located, { ...options, resume: 's9' }), runArgs(agent, located, { ...options, readOnly: true })].every(strings) && typeof shell.cwd === 'string' && Array.isArray(shell.args);
+  });
+  expect(`agents: all ${BUILT_IN_AGENTS.length} built in agents build their run, resume, review and interactive commands`, everyShape);
+  const claude = resolveAgent('claude', {});
+  const review = runArgs(claude, located, { ...options, readOnly: true });
+  expect('agents: Claude Code reviews with a JSON schema and without edit tools', review.includes('--json-schema') && review.includes('--disallowedTools') && review.includes('auto'));
+  const codex = resolveAgent('codex', {});
+  const codexNew = runArgs(codex, located, options);
+  const codexResume = runArgs(codex, located, { ...options, resume: 'thread-1' });
+  expect('agents: Codex runs exec with JSON events, network in its sandbox and the git folder writable', codexNew.slice(0, 2).join() === 'exec,--json' && codexNew.includes('--approve-for-me') && codexNew.includes('--add-dir') && codexNew.includes('sandbox_workspace_write.network_access=true') && codexNew.at(-1) === '-');
+  expect('agents: Codex resumes its thread by id', codexResume.slice(0, 3).join() === 'exec,resume,thread-1' && codexResume.includes('--output-schema'));
+  const staged = stageRun(codex, { cwd: folder, prompt: 'review it', schema: REVIEW_SCHEMA });
+  const written = JSON.parse(fs.readFileSync(path.join(folder, SCHEMA_FILE), 'utf8'));
+  expect('agents: a schema for Codex is written in strict form, every object closed and every field listed', staged.schemaFile === SCHEMA_FILE && written.additionalProperties === false && written.properties.findings.items.required.join() === 'file,line,problem,fix' && written.properties.findings.items.properties.fix.type.includes('null'));
+  const copilot = resolveAgent('copilot', {});
+  const fromFile = stageRun(copilot, { cwd: folder, prompt: 'build it', schema: null });
+  expect('agents: an agent that cannot read stdin gets the prompt from .hw/prompt.md', fromFile.input === '' && fs.readFileSync(path.join(folder, '.hw', 'prompt.md'), 'utf8') === 'build it' && runArgs(copilot, located, options).includes(READ_PROMPT_FILE));
+  const strict = strictSchema(AUDIT_SCHEMA);
+  expect('agents: strict schemas close nested objects too', strict.properties.drop.items.additionalProperties === false && strict.properties.issues.items.properties.depends.type.includes('null'));
+
+  const run = (id, log, exit) => outcomeOf(resolveAgent(id, {}), log, exit, 'auto');
+  const codexDone = run('codex', lines({ type: 'thread.started', thread_id: 'th-1' }, { type: 'turn.started' }, { type: 'item.completed', item: { type: 'agent_message', text: '{"ready": true, "findings": []}' } }, { type: 'turn.completed' }), 0);
+  expect('runs: a Codex turn that completed succeeds, keeps its thread and its answer', codexDone.outcome === 'success' && codexDone.sessionId === 'th-1' && verdictFrom(codexDone.parsed, REVIEW_SCHEMA)?.ready === true);
+  expect('runs: a Codex usage limit stops the builder', run('codex', lines({ type: 'thread.started', thread_id: 'th-2' }, { type: 'turn.failed', error: { message: "You've hit your usage limit." } }), 1).outcome === 'limited');
+  expect('runs: Codex without a login stops the builder for the account', run('codex', 'Error: Not logged in. Run `codex login` or set CODEX_API_KEY.', 1).outcome === 'account');
+  const gemini = run('gemini', lines({ type: 'init', session_id: 'g-1' }, { type: 'message', role: 'assistant', content: 'Working', delta: true }, { type: 'tool_use', tool_name: 'read_file' }, { type: 'message', role: 'assistant', content: '{"ready": false, ', delta: true }, { type: 'message', role: 'assistant', content: '"findings": [{"problem": "no test", "file": null}]}', delta: true }, { type: 'result', status: 'success' }), 0);
+  const geminiVerdict = verdictFrom(gemini.parsed, REVIEW_SCHEMA);
+  expect('runs: Gemini streamed pieces join into one answer after the last tool call', gemini.outcome === 'success' && gemini.sessionId === 'g-1' && geminiVerdict?.ready === false && geminiVerdict.findings[0].problem === 'no test' && !('file' in geminiVerdict.findings[0]));
+  expect('runs: a Gemini quota error stops the builder', run('gemini', lines({ type: 'init', session_id: 'g-2' }, { type: 'result', status: 'error', error: { message: "Quota exceeded for quota metric 'Gemini requests'" } }), 1).outcome === 'limited');
+  expect('runs: Gemini without an auth method stops the builder for the account', run('gemini', 'Please set an Auth method in your settings.json', 41).outcome === 'account');
+  const opencode = run('opencode', lines({ type: 'step_start', sessionID: 'ses_1' }, { type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'All done' } }, { type: 'step_finish', sessionID: 'ses_1', part: { reason: 'stop' } }), 0);
+  expect('runs: an OpenCode run that stopped cleanly succeeds and keeps its session', opencode.outcome === 'success' && opencode.sessionId === 'ses_1' && opencode.parsed.final === 'All done');
+  expect('runs: an OpenCode provider key error stops the builder for the account', run('opencode', lines({ type: 'error', sessionID: 'ses_2', error: { name: 'ProviderAuthError', data: { message: 'Invalid API key provided' } } }), 1).outcome === 'account');
+  expect('runs: a Copilot rate limit stops the builder', run('copilot', lines({ type: 'session.error', data: { message: 'You hit a rate limit on premium requests' } }), 1).outcome === 'limited');
+  expect('runs: Qwen Code and Amp speak the Claude stream', run('qwen', lines({ type: 'system', subtype: 'init', session_id: 'q-1' }, { type: 'result', subtype: 'success', is_error: false, session_id: 'q-1', result: 'ok' }), 0).sessionId === 'q-1' && run('amp', lines({ type: 'result', subtype: 'success', is_error: false, session_id: 'T-1', result: 'ok' }), 0).outcome === 'success');
+  expect('runs: Droid prints one JSON object at the end, even after other output', run('droid', `warming up\n${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'd-1' }, null, 2)}`, 0).sessionId === 'd-1');
+  expect('runs: a plain agent that exits 0 succeeds', run('aider', 'Applied edit to apps/web/a.ts', 0).outcome === 'success');
+  expect('runs: a plain agent with a bad key stops the builder for the account', run('aider', 'litellm.AuthenticationError: invalid api key', 1).outcome === 'account');
+  expect('runs: a plain agent cut off with no exit code is interrupted', run('goose', 'still working', null).outcome === 'interrupted');
+  expect('runs: an agent that printed nothing and failed never started', run('grok', '', 1).outcome === 'not-started');
+  expect('runs: any other failure is retried later', run('grok', 'something broke', 2).outcome === 'error');
+
+  const fenced = verdictFrom({ final: 'Notes {not json} and a } brace.\n```json\n{"ready": true, "findings": [{"problem": "a } in text"}]}\n```' }, REVIEW_SCHEMA);
+  expect('verdicts: the answer is found in a fenced block even with braces in the prose and in strings', fenced?.ready === true && fenced.findings[0].problem === 'a } in text');
+  expect('verdicts: an answer that does not match the schema is no answer', verdictFrom({ final: '{"ready": "yes"}' }, REVIEW_SCHEMA) === null);
+
+  const config = { builder: { agent: 'mine' }, agents: { mine: { command: 'mycli', args: ['run', '--yes', '{prompt}'], newSession: ['--new', '{session}'], resume: ['--session', '{session}'], limit: 'slow down' } } };
+  const mine = resolveAgent('mine', config);
+  const mineArgs = mine.args({ session: 's1', resume: 's1' });
+  expect('agents: any other command line agent runs from hw/config.json with its prompt, session and limit text', mine.prompt === 'file' && mineArgs.join(' ') === `run --yes ${READ_PROMPT_FILE} --session s1` && outcomeOf(mine, 'please slow down', 1, 'auto').outcome === 'limited' && agentProblems(config).length === 0);
+  const broken = agentProblems({ builder: { agent: 'nobody' }, agents: { 'Bad Name': { args: 'x', output: 'xml', account: '(' } } });
+  expect('agents: a broken agent config names each problem', ['lowercase', 'command', 'list of strings', 'output must be', 'regular expression', 'not a known agent'].every((part) => broken.some((problem) => problem.includes(part))));
+  const saved = process.env.HW_AGENT;
+  try {
+    delete process.env.HW_AGENT;
+    const fromConfig = chooseAgent(folder, { builder: { agent: 'gemini' } });
+    process.env.HW_AGENT = 'codex';
+    const fromEnv = chooseAgent(folder, { builder: { agent: 'gemini' } });
+    const fromFlag = chooseAgent(folder, { builder: { agent: 'gemini' } }, 'qwen');
+    expect('agents: a flag beats HW_AGENT, which beats the team default', fromConfig === 'gemini' && fromEnv === 'codex' && fromFlag === 'qwen');
+  } finally {
+    if (saved === undefined) delete process.env.HW_AGENT;
+    else process.env.HW_AGENT = saved;
+  }
+}
+
+function attribution(expect) {
+  const message = ['feat(web): board — counts (#4)', '', 'Body text, 2025–26.', '', 'Co-authored-by: Sam <sam@example.com>', 'Co-Authored-By: Claude <noreply@anthropic.com>', 'Co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>', 'Co-authored-by: aider (gpt-5) <noreply@aider.chat>', 'Amp-Thread-ID: https://ampcode.com/threads/T-1', 'Generated by protoc for the schema', '\u{1F916} Generated with [Claude Code](https://claude.com/claude-code)', ''].join('\n');
+  const cleaned = withoutDashes(withoutAttribution(message));
+  expect('git rules: AI credit lines leave commit messages, people and other tools stay', cleaned.includes('Co-authored-by: Sam') && cleaned.includes('Generated by protoc') && !/claude|copilot|aider|amp-thread/i.test(cleaned));
+  expect('git rules: em and en dashes leave commit messages', cleaned.startsWith('feat(web): board, counts (#4)') && cleaned.includes('2025-26') && !/[–—]/.test(cleaned));
+}
+
+function gitGuards(expect, folder) {
+  const place = path.join(folder, 'guards');
+  fs.mkdirSync(place);
+  const { repo, git } = makeRepository(place);
+  git(['config', 'core.hooksPath', 'hw/githooks']);
+  const attempt = (args, env = {}) => spawnSync('git', args, { cwd: repo, encoding: 'utf8', env: { ...process.env, ...env } });
+  const onMain = attempt(['commit', '-q', '--allow-empty', '-m', 'chore: on main']);
+  expect('git rules: nobody commits on the default branch', onMain.status !== 0 && onMain.stderr.includes('Never commit on the default branch'));
+  git(['checkout', '-q', '-b', 'web/7_board']);
+  fs.mkdirSync(path.join(repo, 'apps', 'api'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'apps', 'api', 'routes.ts'), 'export const routes = [];\n');
+  git(['add', '-A']);
+  const outside = attempt(['commit', '-q', '-m', 'feat(web): reach over (#7)']);
+  expect('git rules: a lane cannot commit files it does not own, whatever agent wrote them', outside.status !== 0 && outside.stderr.includes('apps/api/routes.ts'));
+  git(['reset', '-q']);
+  fs.rmSync(path.join(repo, 'apps', 'api'), { recursive: true, force: true });
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'board.ts'), 'export const board = 1;\n');
+  git(['add', '-A']);
+  const messageFile = path.join(place, 'message.txt');
+  fs.writeFileSync(messageFile, 'feat(web): board — first cut (#7)\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n');
+  const inLane = attempt(['commit', '-q', '-F', messageFile]);
+  const logged = execFileSync('git', ['log', '-1', '--format=%B'], { cwd: repo, encoding: 'utf8' });
+  expect('git rules: a commit inside the lane goes through, cleaned of AI credit and dashes', inLane.status === 0 && logged.startsWith('feat(web): board, first cut (#7)') && !logged.includes('Claude'));
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'more.ts'), 'export const more = 1;\n');
+  git(['add', '-A']);
+  const asAgent = attempt(['-c', 'user.name=Dev (aider)', 'commit', '-q', '-m', 'feat(web): more (#7)']);
+  expect('git rules: a commit made as an AI agent is refused', asAgent.status !== 0 && asAgent.stderr.includes('AI agent'));
+  const toMain = attempt(['push', '-q', 'origin', 'HEAD:main']);
+  const toBranch = attempt(['push', '-q', 'origin', 'HEAD']);
+  expect('git rules: nobody pushes to the default branch, task branches push fine', toMain.status !== 0 && toMain.stderr.includes('Never push to main') && toBranch.status === 0);
+  git(['config', 'hw.guards', 'false']);
+  git(['checkout', '-q', 'main']);
+  expect('git rules: git config hw.guards false turns them off for the kit itself', attempt(['commit', '-q', '--allow-empty', '-m', 'chore: kit work']).status === 0);
+}
+
+function reviewUndo(expect, folder) {
+  const place = path.join(folder, 'undo');
+  fs.mkdirSync(place);
+  const { repo, git } = makeRepository(place);
+  git(['checkout', '-q', '-b', 'web/8_review']);
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'draft.ts'), 'export const draft = 1;\n');
+  const before = snapshot(repo);
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'legacy.ts'), 'export const legacy = 2;\n');
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'review-made.ts'), 'export const made = 1;\n');
+  git(['add', 'apps/web/review-made.ts']);
+  git(['commit', '-q', '--no-verify', '-m', 'review edit']);
+  fs.writeFileSync(path.join(repo, 'apps', 'web', 'stray.ts'), 'export const stray = 1;\n');
+  const undone = restoreSnapshot(repo, before);
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const kept = fs.existsSync(path.join(repo, 'apps', 'web', 'draft.ts'));
+  const gone = !fs.existsSync(path.join(repo, 'apps', 'web', 'stray.ts')) && !fs.existsSync(path.join(repo, 'apps', 'web', 'review-made.ts'));
+  const reverted = fs.readFileSync(path.join(repo, 'apps', 'web', 'legacy.ts'), 'utf8').includes('old comment');
+  expect('reviews: whatever a reviewer changed is undone, the work that was there stays', undone.restored && head === before.head && kept && gone && reverted);
 }
 
 function commentScanner(expect) {
@@ -595,7 +736,7 @@ async function removeWhenUnlocked(folder) {
   }
 }
 
-const SECTIONS = [globsAndLanes, scheduling, runSummaries, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, shipping, conflictPrompts, builderSteps, hooks, kitHygiene];
+const SECTIONS = [globsAndLanes, scheduling, runSummaries, agentAdapters, attribution, gitGuards, reviewUndo, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, shipping, conflictPrompts, builderSteps, hooks, kitHygiene];
 
 export async function runSelftest() {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-selftest-'));

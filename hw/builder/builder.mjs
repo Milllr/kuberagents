@@ -2,14 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MINIMUM_CLAUDE_VERSION, claudeVersion, locateClaude } from '../core/claude.mjs';
+import { agentProblemsOnThisMachine, chooseAgent, locateAgent, needsVerdictInstructions, newSession, resolveAgent, runArgs, stageRun, verdictFrom } from '../core/agents.mjs';
 import { configProblems, loadConfig } from '../core/config.mjs';
 import { EXIT, HwError } from '../core/errors.mjs';
 import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/files.mjs';
-import { baseRef, checkpoint, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout } from '../core/git.mjs';
+import { baseRef, checkpoint, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout, restoreSnapshot, snapshot } from '../core/git.mjs';
 import { GitHub } from '../core/github.mjs';
+import { installGuards } from '../core/guards.mjs';
+import { claimBeat, sendBeat } from '../core/heartbeat.mjs';
 import { laneNames, loadLanes } from '../core/lanes.mjs';
-import { pidAlive, run, versionAtLeast } from '../core/proc.mjs';
+import { pidAlive, run } from '../core/proc.mjs';
 import { humanWork, remainingWork, startable, takeovers } from '../core/schedule.mjs';
 import { ACTIVE_STATUSES, CONTROL, MARKERS, STATUS, formatHwBlock, issueMeta } from '../core/tasks.mjs';
 import { openTaskWorktree, removeTaskWorktree, worktreesOf } from '../core/worktree.mjs';
@@ -22,7 +24,6 @@ const HW_ENTRY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const WORK_STAGES = new Set(['build', 'fix', 'conflict', 'cifix']);
 const FAILED_CHECKS = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
 const PASSED_CHECKS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-const READ_ONLY_TOOLS_DENIED = 'Edit,Write,NotebookEdit,Bash(git commit:*),Bash(git push:*)';
 const BACKOFF_MINUTES = [1, 3, 8, 15, 30];
 const BOARD_INTERVAL_MS = 120_000;
 const SHEPHERD_INTERVAL_MS = 60_000;
@@ -33,15 +34,15 @@ const EMPTY_STATE = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 
 const RETRIES_BEFORE_PEOPLE = 2;
 
 const HALT_REASONS = {
-  limited: () => 'Claude reported a usage limit',
-  account: (detail) => `Claude Code could not use this account (${detail})`,
-  'wrong-mode': (detail, mode) => `workers started in ${detail} permission mode instead of ${mode}, so their edits would be refused`,
+  limited: (agent) => `${agent.name} reported a usage limit`,
+  account: (agent, detail) => `${agent.name} could not use this account (${detail})`,
+  'wrong-mode': (agent, detail, mode) => `workers started in ${detail} permission mode instead of ${mode}, so their edits would be refused`,
 };
 
 const HALT_ADVICE = {
-  limited: 'Use a limit reset or wait for it, then run node hw resume.',
-  account: 'Run claude on this machine to sign in again, then run node hw resume.',
-  'wrong-mode': 'Auto mode needs a plan and model that support it. Turn it on, or set builder.permissionMode in hw/config.json, then run node hw resume.',
+  limited: () => 'Use a limit reset or wait for it, then run node hw resume.',
+  account: (agent) => `Sign in to ${agent.name} on this machine again (run ${agent.bins[0]}), then run node hw resume.`,
+  'wrong-mode': () => 'Auto mode needs a plan and model that support it. Turn it on, or set builder.permissionMode in hw/config.json, then run node hw resume.',
 };
 
 export function log(...parts) {
@@ -49,17 +50,18 @@ export function log(...parts) {
 }
 
 export class Builder {
-  constructor(cwd, { once = false, force = false } = {}) {
+  constructor(cwd, { once = false, force = false, agent = '', reviewAgent = '' } = {}) {
     this.root = mainCheckout(cwd);
     if (!this.root) throw new HwError('run node hw build inside the repo');
-    this.options = { once, force };
+    this.options = { once, force, agent, reviewAgent };
     this.github = new GitHub({ cwd: this.root });
     this.dir = path.join(this.root, '.hw', 'builder');
     fs.mkdirSync(path.join(this.dir, 'logs'), { recursive: true });
     this.stateFile = path.join(this.dir, 'state.json');
     this.state = { ...EMPTY_STATE, ...readJSON(this.stateFile, {}) };
-    this.claude = locateClaude();
-    this.config = loadConfig(this.root);
+    this.gitDir = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: this.root }).out || path.join(this.root, '.git');
+    this.guards = installGuards(this.root);
+    this.loadSettings();
     this.halt = null;
     this.lastBoard = 0;
     this.lastShepherd = 0;
@@ -68,6 +70,22 @@ export class Builder {
 
   get settings() {
     return this.config.builder;
+  }
+
+  loadSettings() {
+    this.config = loadConfig(this.root);
+    this.workerId = chooseAgent(this.root, this.config, this.options.agent);
+    this.reviewerId = this.options.reviewAgent || this.settings.reviewAgent || this.workerId;
+    this.worker = resolveAgent(this.workerId, this.config);
+    this.reviewer = resolveAgent(this.reviewerId, this.config);
+  }
+
+  agentFor(task) {
+    return resolveAgent(task.runAgent ?? 'claude', this.config) ?? this.worker;
+  }
+
+  agentNames() {
+    return this.reviewer.id === this.worker.id ? this.worker.name : `${this.worker.name}, reviews by ${this.reviewer.name}`;
   }
 
   save() {
@@ -84,13 +102,11 @@ export class Builder {
 
   preflight() {
     const problems = configProblems(this.config, loadLanes(this.root));
-    if (!this.claude) problems.push('Claude Code is not on PATH. Install it, then run node hw setup.');
-    if (this.claude && !this.claude.fake) {
-      const version = claudeVersion(this.claude);
-      if (!version || !versionAtLeast(version, MINIMUM_CLAUDE_VERSION)) {
-        problems.push(`Claude Code ${version ?? 'of an unknown version'} is too old: the builder needs ${MINIMUM_CLAUDE_VERSION} or newer (run claude update).`);
-      }
+    for (const [id, agent] of [[this.workerId, this.worker], [this.reviewerId, this.reviewer]]) {
+      if (!agent) problems.push(`"${id}" is not a known agent. Built in: run node hw agents to list them, or define it under "agents" in hw/config.json.`);
     }
+    for (const agent of new Set([this.worker, this.reviewer].filter(Boolean))) problems.push(...agentProblemsOnThisMachine(agent));
+    if (this.guards.note) log(this.guards.note);
     if (!this.config.check.trim()) {
       problems.push('hw/config.json has no "check" command. The builder ships only work that passes it, so set it first (CI runs the same command).');
     }
@@ -124,27 +140,38 @@ export class Builder {
     return Date.now() - board.at < OTHER_BUILDER_FRESH_MS ? board : null;
   }
 
+  resumable(task) {
+    return Boolean(task.sessionId) && (task.agent ?? 'claude') === this.worker.id;
+  }
+
   launch(task, prompt, { resume = false, schema = null, readOnly = false } = {}) {
     const settings = this.settings;
+    const agent = readOnly ? this.reviewer : this.worker;
+    const located = locateAgent(agent) ?? (() => {
+      throw new HwError(`${agent.name} is no longer on PATH`);
+    })();
     const model = readOnly ? settings.reviewModel || settings.model : settings.model;
-    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', settings.permissionMode, '--permission-prompts', 'none'];
-    if (model) args.push('--model', model);
-    if (resume && task.sessionId) args.push('--resume', task.sessionId);
-    if (schema) args.push('--json-schema', JSON.stringify(schema));
-    if (readOnly) args.push('--disallowedTools', READ_ONLY_TOOLS_DENIED);
-    const logFile = path.join(this.dir, 'logs', `${task.key}-${task.stage}-${Date.now()}.jsonl`);
+    const resuming = !readOnly && resume && this.resumable(task) ? task.sessionId : null;
+    const session = resuming ?? newSession(agent, task.key);
+    if (!readOnly && session && agent.sessions === 'own') Object.assign(task, { sessionId: session, agent: agent.id });
+    if (!readOnly && !resuming && agent.sessions !== 'own') Object.assign(task, { sessionId: null, agent: agent.id });
+    if (readOnly && task.issue) task.snapshot = snapshot(task.worktree);
+    const full = schema && needsVerdictInstructions(agent) ? `${prompt}\n\n${prompts.answerWith(schema)}` : prompt;
+    const { input, schemaFile } = stageRun(agent, { cwd: task.worktree, prompt: full, schema });
+    const args = runArgs(agent, located, { model, resume: resuming, session, mode: settings.permissionMode, readOnly, schema, schemaFile, gitDir: this.gitDir, cwd: task.worktree });
+    const logFile = path.join(this.dir, 'logs', `${task.key}-${task.stage}-${Date.now()}.log`);
     const env = {
       ...process.env,
+      ...agent.env,
       HW_LANE: task.lane || 'integrator',
       HW_ISSUE: task.issue ? String(task.issue) : '',
       HW_WORKER: 'builder',
-      CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '1',
     };
-    const pid = startWorker(this.claude, { cwd: task.worktree, prompt, logFile, env, args });
-    Object.assign(task, { pid, logFile, savedAt: Date.now(), startedAt: task.startedAt ?? Date.now() });
+    const pid = startWorker(located, { cwd: task.worktree, input, logFile, env, args });
+    Object.assign(task, { pid, logFile, runAgent: agent.id, savedAt: Date.now(), startedAt: task.startedAt ?? Date.now() });
     this.save();
-    const resumed = resume && task.sessionId ? ' (resumed)' : '';
-    log(task.issue ? `${task.key}: ${task.stage}${resumed} started` : `${task.stage} started`);
+    const resumed = resuming ? ' (resumed)' : '';
+    log(task.issue ? `${task.key}: ${task.stage}${resumed} started with ${agent.name}` : `${task.stage} started with ${agent.name}`);
   }
 
   launchReview(task) {
@@ -152,12 +179,25 @@ export class Builder {
     this.launch(task, prompts.reviewPrompt(task, { reviewer, base: this.base() }), { schema: REVIEW_SCHEMA, readOnly: true });
   }
 
+  undoReviewEdits(task) {
+    if (!task.snapshot) return;
+    const undone = restoreSnapshot(task.worktree, task.snapshot);
+    task.snapshot = null;
+    if (undone.restored) log(`${task.key}: the review changed the branch, so its changes were undone`);
+  }
+
+  beat(task) {
+    if (this.agentFor(task).hooks || !task.issue || !WORK_STAGES.has(task.stage)) return;
+    const due = claimBeat(this.root, task.issue, this.settings.checkpointMinutes);
+    if (due) sendBeat({ main: this.root, cwd: task.worktree, issue: task.issue, checkpoint: due.checkpoint, env: { ...process.env, HW_WORKER: 'builder' } });
+  }
+
   runStage(task) {
     if (task.stage === 'ship') return this.ship(task);
     if (task.stage === 'merging') return this.watchPullRequest(task);
     if (task.stage === 'review') return this.launchReview(task);
-    const prompt = task.sessionId ? prompts.continuePrompt() : prompts.buildPrompt(task, this.base());
-    return this.launch(task, prompt, { resume: Boolean(task.sessionId) });
+    const prompt = this.resumable(task) ? prompts.continuePrompt() : prompts.buildPrompt(task, this.base());
+    return this.launch(task, prompt, { resume: this.resumable(task) });
   }
 
   retryLater(task, why) {
@@ -179,25 +219,31 @@ export class Builder {
     log(`${task.key}: blocked (${why.split('\n')[0]})`);
   }
 
+  keepSession(task, agent, result) {
+    if (result.sessionId && WORK_STAGES.has(task.stage) && agent.sessions === 'reported') Object.assign(task, { sessionId: result.sessionId, agent: agent.id });
+  }
+
   finishRun(task) {
-    const result = summarizeRun(task.logFile, this.settings.permissionMode);
+    const agent = this.agentFor(task);
+    const result = summarizeRun(task.logFile, agent, this.settings.permissionMode);
     task.pid = null;
-    if (result.sessionId && WORK_STAGES.has(task.stage)) task.sessionId = result.sessionId;
+    if (task.stage === 'review') this.undoReviewEdits(task);
+    this.keepSession(task, agent, result);
     if (HALTING_OUTCOMES.has(result.outcome)) {
       task.relaunch = true;
-      this.halt = { task, outcome: result.outcome, detail: result.detail };
+      this.halt = { task, agent, outcome: result.outcome, detail: result.detail };
       return this.save();
     }
-    if (result.outcome === 'not-started') return this.retryLater(task, 'Claude Code did not start');
+    if (result.outcome === 'not-started') return this.retryLater(task, `${agent.name} did not start`);
     if (result.outcome === 'interrupted') {
       task.interruptions = (task.interruptions ?? 0) + 1;
       if (task.interruptions === 1) return this.runStage(task);
       return this.retryLater(task, 'the worker stopped before it finished');
     }
-    if (result.outcome === 'error') return this.retryLater(task, `Claude Code ended with an error (${result.detail})`);
+    if (result.outcome === 'error') return this.retryLater(task, `${agent.name} ended with an error (${result.detail})`);
     task.interruptions = 0;
     task.attempt = 0;
-    return this.advance(task, result.result);
+    return this.advance(task, result);
   }
 
   advance(task, result) {
@@ -213,7 +259,7 @@ export class Builder {
       task.stage = 'merging';
       return this.save();
     }
-    if (task.stage === 'review') return this.handleVerdict(task, result.structured_output);
+    if (task.stage === 'review') return this.handleVerdict(task, verdictFrom(result.parsed, REVIEW_SCHEMA, result.log));
     if (task.stage === 'conflict' || task.stage === 'cifix') {
       task.stage = 'ship';
       return this.ship(task);
@@ -312,7 +358,7 @@ export class Builder {
   }
 
   progress(task) {
-    if (workerAlive(task)) return;
+    if (workerAlive(task)) return this.beat(task);
     if (task.retryAt && Date.now() < task.retryAt) return;
     if (task.retryAt || task.relaunch) {
       task.retryAt = null;
@@ -326,6 +372,7 @@ export class Builder {
 
   forget(task, { removeWorktree }) {
     if (workerAlive(task)) stopWorker(task);
+    this.undoReviewEdits(task);
     if (task.worktree) checkpoint(task.worktree, task.issue);
     if (removeWorktree) removeTaskWorktree(this.root, { path: task.worktree, branch: task.branch });
     delete this.state.tasks[task.key];
@@ -456,14 +503,15 @@ export class Builder {
 
   finishAudit(open) {
     const audit = this.state.audit;
-    const result = summarizeRun(audit.logFile, this.settings.permissionMode);
+    const agent = this.agentFor(audit);
+    const result = summarizeRun(audit.logFile, agent, this.settings.permissionMode);
     git(['worktree', 'remove', '--force', audit.worktree], { cwd: this.root, timeout: 120_000 });
     this.state.audit = null;
     if (HALTING_OUTCOMES.has(result.outcome)) {
-      this.halt = { task: null, outcome: result.outcome, detail: result.detail };
+      this.halt = { task: null, agent, outcome: result.outcome, detail: result.detail };
       return 'halt';
     }
-    const report = result.outcome === 'success' ? result.result.structured_output : null;
+    const report = result.outcome === 'success' ? verdictFrom(result.parsed, AUDIT_SCHEMA, result.log) : null;
     if (!report) {
       this.state.auditFailures = (this.state.auditFailures ?? 0) + 1;
       const minutes = BACKOFF_MINUTES[Math.min(this.state.auditFailures - 1, BACKOFF_MINUTES.length - 1)];
@@ -504,10 +552,12 @@ export class Builder {
     for (const task of Object.values(this.state.tasks)) {
       if (workerAlive(task)) stopWorker(task);
       if (WORK_STAGES.has(task.stage) || task.stage === 'review') {
-        const last = summarizeRun(task.logFile, this.settings.permissionMode);
-        if (last.sessionId && WORK_STAGES.has(task.stage)) task.sessionId = last.sessionId;
-        if (!last.result || last.outcome !== 'success') task.relaunch = true;
+        const agent = this.agentFor(task);
+        const last = summarizeRun(task.logFile, agent, this.settings.permissionMode);
+        this.keepSession(task, agent, last);
+        if (last.outcome !== 'success') task.relaunch = true;
       }
+      this.undoReviewEdits(task);
       if (task.worktree) checkpoint(task.worktree, task.issue);
     }
     const audit = this.state.audit;
@@ -520,13 +570,13 @@ export class Builder {
   }
 
   stopForHalt(control) {
-    const { task, outcome, detail } = this.halt;
+    const { task, agent, outcome, detail } = this.halt;
     this.halt = null;
-    const reason = HALT_REASONS[outcome](detail, this.settings.permissionMode);
+    const reason = HALT_REASONS[outcome](agent, detail, this.settings.permissionMode);
     if (control) {
       this.github.editIssue(control.number, { add: [CONTROL.stop] });
       const where = task?.issue ? ` while working on #${task.issue}` : '';
-      this.github.comment(control.number, `@${this.github.login()} The builder stopped because ${reason}${where}. Work is saved. ${HALT_ADVICE[outcome]}`);
+      this.github.comment(control.number, `@${this.github.login()} The builder stopped because ${reason}${where}. Work is saved. ${HALT_ADVICE[outcome](agent)}`);
     }
     this.stopAll();
     log(`${reason}: the builder stopped until node hw resume`);
@@ -546,6 +596,8 @@ export class Builder {
       `Builder on ${os.hostname()} at ${new Date().toISOString()}`,
       '',
       `State: ${summary}`,
+      '',
+      `Agent: ${this.agentNames()}`,
       '',
       '| Issue | Lane | Stage | Process |',
       '| --- | --- | --- | --- |',
@@ -577,7 +629,11 @@ export class Builder {
 
   cycle() {
     this.catchUp();
-    this.config = loadConfig(this.root);
+    this.loadSettings();
+    if (!this.worker || !this.reviewer) {
+      log(`hw/config.json names an agent this machine does not know (${!this.worker ? this.workerId : this.reviewerId}); fix it, then the builder continues`);
+      return 'idle';
+    }
     const control = this.github.controlIssue();
     const labels = control?.labels ?? [];
     if (!this.options.force && !labels.includes('phase:build')) {
@@ -643,7 +699,7 @@ export class Builder {
 
   async run() {
     this.catchUp();
-    this.config = loadConfig(this.root);
+    this.loadSettings();
     const problems = this.preflight();
     if (problems.length) throw new HwError(`the builder cannot start:\n${problems.map((problem) => `  * ${problem}`).join('\n')}`);
     const unlock = this.lock();
@@ -666,7 +722,7 @@ export class Builder {
     };
     process.once('SIGINT', exitOnSignal);
     process.once('SIGTERM', exitOnSignal);
-    log(`builder started in ${this.root}`);
+    log(`builder started in ${this.root} with ${this.agentNames()}`);
     try {
       for (;;) {
         let outcome;

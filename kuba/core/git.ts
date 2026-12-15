@@ -125,10 +125,13 @@ export function restoreSnapshot(cwd: string, saved: Snapshot | null | undefined)
   return { restored: true, moved: moved || switched, files: added.length };
 }
 
-export function pushBranch(cwd: string, timeout = 120_000): RunResult {
+export type Lease = { branch: string; tip: string };
+
+export function pushBranch(cwd: string, timeout = 120_000, lease?: Lease): RunResult {
   const plain = git(['push', '-u', 'origin', 'HEAD'], { cwd, timeout });
   if (plain.ok) return plain;
-  return git(['push', '--force-with-lease', '--force-if-includes', '-u', 'origin', 'HEAD'], { cwd, timeout });
+  const replace = lease ? [`--force-with-lease=refs/heads/${lease.branch}:${lease.tip}`] : ['--force-with-lease', '--force-if-includes'];
+  return git(['push', ...replace, '-u', 'origin', 'HEAD'], { cwd, timeout });
 }
 
 export function checkpoint(cwd: string, issue: number): boolean {

@@ -3,6 +3,7 @@ import { EXIT } from '../core/errors.ts';
 import { checkpoint } from '../core/git.ts';
 import { commitMessage, preCommit, prePush, type GuardResult } from '../core/guards.ts';
 import { GitHub } from '../core/github.ts';
+import { checkpointsHeld } from '../core/heartbeat.ts';
 import { MARKERS, STATUS, labelNames } from '../core/tasks.ts';
 import { Workspace } from '../core/workspace.ts';
 import { defineCommand } from './command.ts';
@@ -24,7 +25,7 @@ export const heartbeat = defineCommand({
     if (role === 'human' && labelNames(github.issue(issue)?.labels).includes(STATUS.stalled)) {
       github.editIssue(issue, { add: [STATUS.doing], remove: [STATUS.stalled] });
     }
-    if (values.checkpoint && workspace.lane && !workspace.onDefaultBranch) checkpoint(workspace.root, issue);
+    if (values.checkpoint && workspace.lane && !workspace.onDefaultBranch && !checkpointsHeld(workspace.main, issue)) checkpoint(workspace.root, issue);
     return EXIT.ok;
   },
 });

@@ -16,7 +16,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/stats-dark.svg">
-  <img src="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/stats-light.svg" width="100%" alt="0 runtime dependencies. 12 AI agents built in, plus any CLI. 249 self checks. 27 simulation checks, run for every agent. 3 OSes in CI. 36 PRs merged at Hack Western 13.">
+  <img src="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/stats-light.svg" width="100%" alt="0 runtime dependencies. 12 AI agents built in, plus any CLI. 251 self checks. 27 simulation checks, run for every agent. 3 OSes in CI. 36 PRs merged at Hack Western 13.">
 </picture>
 
 ## Try it

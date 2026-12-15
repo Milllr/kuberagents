@@ -9,7 +9,7 @@ import { readJSON, readText, removeQuietly, writeJSONAtomic } from '../core/file
 import { baseRef, checkpoint, commitAll, defaultBranch, fastForwardDefault, fetchOrigin, git, hasChanges, mainCheckout, restoreSnapshot, snapshot } from '../core/git.ts';
 import { GitHub, type ControlIssue } from '../core/github.ts';
 import { installGuards } from '../core/guards.ts';
-import { claimBeat, sendBeat } from '../core/heartbeat.ts';
+import { claimBeat, holdCheckpoints, releaseCheckpoints, sendBeat } from '../core/heartbeat.ts';
 import { laneNames, loadLanes } from '../core/lanes.ts';
 import { pidAlive, run } from '../core/proc.ts';
 import { humanWork, remainingWork, startable, takeovers } from '../core/schedule.ts';
@@ -203,6 +203,7 @@ export class Builder {
     if (!readOnly && session && agent.sessions === 'own') Object.assign(task, { sessionId: session, agent: agent.id });
     if (!readOnly && !resuming && agent.sessions !== 'own') Object.assign(task, { sessionId: null, agent: agent.id });
     if (readOnly && task.issue) {
+      holdCheckpoints(this.root, task.issue);
       commitAll(task.worktree, `chore(${task.lane}): work so far (#${task.issue})`);
       task.snapshot = snapshot(task.worktree);
     }
@@ -238,6 +239,7 @@ export class Builder {
   }
 
   undoReviewEdits(task: Task): void {
+    if (task.issue) releaseCheckpoints(this.root, task.issue);
     if (!task.snapshot) return;
     const undone = restoreSnapshot(task.worktree, task.snapshot);
     task.snapshot = null;
@@ -346,7 +348,9 @@ export class Builder {
   }
 
   ship(task: IssueTask): void {
+    holdCheckpoints(this.root, task.issue);
     const shipped = run(process.execPath, [KUBA_ENTRY, 'ship', '--issue', String(task.issue)], { cwd: task.worktree, timeout: 1_800_000 });
+    releaseCheckpoints(this.root, task.issue);
     const tail = (count: number) => shipped.out.split('\n').slice(-count).join('\n');
     if (shipped.code === EXIT.ok) {
       task.stage = 'merging';

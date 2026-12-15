@@ -454,6 +454,17 @@ function shipping(expect: Expect, folder: string) {
   const joined = ship();
   const pushedFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'origin/web/5_shared'], { cwd: repo, encoding: 'utf8' });
   expect('ship: work a teammate pushed to the same branch is kept, not overwritten', joined.status === 0 && pushedFiles.includes('apps/web/teammate.ts') && pushedFiles.includes('apps/web/mine.ts'));
+  const before = revision('HEAD');
+  const minuteAgo = Math.floor(Date.now() / 1000) - 60;
+  const gitAt = (second: number, args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore', env: { ...process.env, GIT_COMMITTER_DATE: `${minuteAgo + second} +0000` } });
+  fs.writeFileSync(path.join(repo, 'review-scratch.txt'), 'left behind\n');
+  git(['add', '-A']);
+  gitAt(0, ['commit', '-q', '-m', 'wip: checkpoint (#5)']);
+  gitAt(20, ['push', '-q', 'origin', 'web/5_shared']);
+  gitAt(10, ['reset', '-q', '--hard', before]);
+  const undone = ship();
+  const shippedFiles = execFileSync('git', ['ls-tree', '-r', '--name-only', 'origin/web/5_shared'], { cwd: repo, encoding: 'utf8' });
+  expect('ship: a pushed checkpoint this branch has since undone is replaced, not a reason to refuse the push', undone.status === 0 && revision('origin/web/5_shared') === revision('HEAD') && !shippedFiles.includes('review-scratch.txt'));
 }
 
 function conflictPrompts(expect: Expect) {
@@ -793,6 +804,15 @@ function hooks(expect: Expect, folder: string) {
   expect('heartbeat: returns at once and records the beat', beat.code === 0 && fs.existsSync(path.join(repo, '.kuba', 'hb', '12.json')));
   const failure = hook('stop_failure.ts', { cwd: repo, hook_event_name: 'StopFailure', error: 'rate_limit', session_id: 's1' }, { KUBA_WORKER: 'builder' });
   expect('stop failure: records the limit event', failure.code === 0 && fs.readdirSync(path.join(repo, '.kuba', 'events')).length === 1);
+  const heartbeatCommand = () => spawnSync(process.execPath, [path.join(repo, 'kuba', 'kuba.ts'), 'heartbeat', '--issue', '12', '--checkpoint'], { cwd: repo, encoding: 'utf8', env: { ...process.env, KUBA_GH: path.join(KIT, 'kuba', 'test', 'noop.ts') } });
+  const pending = () => execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).includes('held.ts');
+  write('apps/web/held.ts', 'export const held = 1;\n');
+  fs.writeFileSync(path.join(repo, '.kuba', 'hb', '12.hold'), String(Date.now()));
+  const heldBeat = heartbeatCommand();
+  const waited = pending();
+  fs.rmSync(path.join(repo, '.kuba', 'hb', '12.hold'));
+  heartbeatCommand();
+  expect('checkpoints wait while the builder reviews or ships the task, then carry on', heldBeat.status === 0 && waited && !pending());
   write('.env', 'TOKEN=x\n');
   write('apps/web/done.ts', 'export const done = 1;\n');
   const saved = commitAll(repo, 'feat(web): done (#12)');

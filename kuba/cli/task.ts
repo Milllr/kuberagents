@@ -8,7 +8,7 @@ import { readText } from '../core/files.ts';
 import { baseRef, commitAll, currentBranch, defaultBranch, fetchOrigin, git, isDefaultBranch, issueFromBranch, mergeBase, pushBranch } from '../core/git.ts';
 import { GitHub } from '../core/github.ts';
 import { installGuards, withoutAttribution } from '../core/guards.ts';
-import { claimBeat, sendBeat } from '../core/heartbeat.ts';
+import { claimBeat, releaseCheckpoints, sendBeat } from '../core/heartbeat.ts';
 import { laneFromBranch, laneNames, loadLanes } from '../core/lanes.ts';
 import { launchSpec, runShell, type Env, type LaunchSpec } from '../core/proc.ts';
 import { describeLint, lintRepository } from '../core/rules.ts';
@@ -111,6 +111,7 @@ function openTask({ root, github, number, lane, force, agent }: { root: string; 
   const labelled = github.editIssue(number, { add: [STATUS.doing], remove: [STATUS.todo, STATUS.stalled, STATUS.blocked, ...(meta.builder ? ['builder'] : [])] });
   if (!labelled.ok) warn(`#${number} is yours, but its labels did not update (${labelled.err}); fix them on GitHub so the builder knows`);
   github.upsertMarkedComment(number, MARKERS.heartbeat, `Last heartbeat at ${new Date().toISOString()} from ${github.login()} (human)`);
+  releaseCheckpoints(root, number);
   ok(`issue #${number} claimed`);
   say('Fetching origin ...');
   const config = loadConfig(root);
@@ -295,13 +296,12 @@ export const keep = defineCommand({
 
 const REFLOG_ENTRIES_CHECKED = 30;
 
-function remoteWorkIsLocal(root: string, branch: string, remoteRef: string): boolean {
-  const tip = git(['rev-parse', '--verify', '--quiet', remoteRef], { cwd: root });
-  if (!tip.ok || git(['merge-base', '--is-ancestor', tip.out, 'HEAD'], { cwd: root }).ok) return true;
+function remoteWorkIsLocal(root: string, branch: string, remoteTip: string | undefined): boolean {
+  if (!remoteTip || git(['merge-base', '--is-ancestor', remoteTip, 'HEAD'], { cwd: root }).ok) return true;
   const history = git(['reflog', 'show', '--format=%H', `refs/heads/${branch}`], { cwd: root });
   const seen = history.ok ? [...new Set(history.out.split('\n').filter(Boolean))] : [];
-  if (seen.includes(tip.out)) return true;
-  return seen.slice(0, REFLOG_ENTRIES_CHECKED).some((entry) => git(['merge-base', '--is-ancestor', tip.out, entry], { cwd: root }).ok);
+  if (seen.includes(remoteTip)) return true;
+  return seen.slice(0, REFLOG_ENTRIES_CHECKED).some((entry) => git(['merge-base', '--is-ancestor', remoteTip, entry], { cwd: root }).ok);
 }
 
 export const ship = defineCommand({
@@ -331,7 +331,9 @@ export const ship = defineCommand({
     const base = baseRef(root);
     const before = mergeBase(root, base);
     const pushedBefore = `origin/${branch}`;
-    const takeRemoteFirst = !remoteWorkIsLocal(root, branch, pushedBefore);
+    const lookup = git(['rev-parse', '--verify', '--quiet', pushedBefore], { cwd: root });
+    const remoteTip = lookup.ok ? lookup.out : undefined;
+    const takeRemoteFirst = !remoteWorkIsLocal(root, branch, remoteTip);
     for (const onto of takeRemoteFirst ? [pushedBefore, base] : [base]) {
       if (git(['rebase', '--autostash', onto], { cwd: root, timeout: 300_000 }).ok) continue;
       const conflicts = git(['diff', '--name-only', '--diff-filter=U'], { cwd: root }).out;
@@ -340,7 +342,7 @@ export const ship = defineCommand({
       return EXIT.conflict;
     }
     if (mergeBase(root, base) !== before && !passesGates(root, config, gates)) return EXIT.checkFailed;
-    const pushed = pushBranch(root);
+    const pushed = pushBranch(root, 120_000, remoteTip ? { branch, tip: remoteTip } : undefined);
     if (!pushed.ok) {
       say(`PUSH FAILED: ${pushed.err}`);
       return EXIT.pushFailed;

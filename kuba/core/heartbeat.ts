@@ -1,9 +1,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { readJSON } from './files.ts';
+import { readJSON, removeFile } from './files.ts';
 import { spawnDetached, type Env } from './proc.ts';
 
 export const BEAT_MS = 5 * 60e3;
+const HOLD_MS = 2 * 3600e3;
+
+function holdFile(main: string, issue: number): string {
+  return path.join(main, '.kuba', 'hb', `${issue}.hold`);
+}
+
+export function holdCheckpoints(main: string, issue: number): void {
+  fs.mkdirSync(path.join(main, '.kuba', 'hb'), { recursive: true });
+  fs.writeFileSync(holdFile(main, issue), String(Date.now()));
+}
+
+export function releaseCheckpoints(main: string, issue: number): void {
+  removeFile(holdFile(main, issue));
+}
+
+export function checkpointsHeld(main: string, issue: number, now = Date.now()): boolean {
+  try {
+    return now - fs.statSync(holdFile(main, issue)).mtimeMs < HOLD_MS;
+  } catch {
+    return false;
+  }
+}
 
 type Beats = { beat: number; checkpoint: number };
 

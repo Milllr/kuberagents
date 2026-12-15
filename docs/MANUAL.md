@@ -64,7 +64,7 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 
 ## When people drop off
 
-* Every session sends a heartbeat to its issue every 5 minutes while it works and pushes a checkpoint commit every 10, so work is never only on one laptop. Claude Code sends them from its hooks. For other agents the builder sends them while its worker runs, and `node kuba new` and `node kuba next` send them while the worktree keeps changing and for 40 minutes after the last change.
+* Every session sends a heartbeat to its issue every 5 minutes while it works and pushes a checkpoint commit every 10, so work is never only on one laptop. Claude Code sends them from its hooks. For other agents the builder sends them while its worker runs, and `node kuba new` and `node kuba next` send them while the worktree keeps changing and for 40 minutes after the last change. Checkpoints pause while the builder reviews or ships a task, so a review's scratch edits never reach GitHub.
 * If a teammate's Claude Code session stops on a usage limit, a hook marks their issue stalled and the builder takes it over after 5 minutes unless they come back. With other agents, run `node kuba release <issue>` when you run out, or the builder takes over once the heartbeats stop for 20 minutes.
 * If a teammate just goes quiet (sleep, dead laptop), the builder takes the issue over after 20 minutes without a heartbeat. The same goes for a task a builder on another laptop had when that builder went quiet.
 * `node kuba release <issue>` hands an issue over right away. `node kuba keep <issue>` cancels a pending takeover.
@@ -218,7 +218,7 @@ Only Claude Code also has hooks around each tool call: lanes before an edit, the
 
 ## How it's tested
 
-* `node kuba selftest`: 249 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, invites, the code rules, log pruning and command quoting (250 on Windows, which adds a real .cmd round trip)
+* `node kuba selftest`: 251 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, invites, the code rules, log pruning and command quoting (252 on Windows, which adds a real .cmd round trip)
 * `node kuba simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
 * CI type checks the kit with TypeScript 7 in strict mode, runs the self test and the simulation on Linux, macOS and Windows with Node 22, and on Linux with Node 22.18.0 and Node 26 too, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
 * Nothing to install: TypeScript that Node runs as it is, git worktrees, GitHub and the agent you already use

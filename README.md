@@ -1,16 +1,9 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/hero-dark.svg">
-  <img src="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/hero-light.svg" width="100%" alt="kuberagents. Teammates and Claude workers build in their own lanes, Claude takes over a task when its teammate goes quiet, and everything lands on main through one merge queue.">
+  <img src="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/hero-light.svg" width="100%" alt="kuberagents. Teammates and Claude workers build in their own lanes, Claude takes over when a teammate goes quiet, and every task lands on main through one merge queue.">
 </picture>
 
 <p align="center">Kubernetes for multiple people working on the same 0 -> 1 project. Specialized for ad hoc, fast builds or hackathons.</p>
-
-<p align="center">
-  <a href="https://github.com/Milllr/kuberagents/actions/workflows/kit.yml"><img src="https://github.com/Milllr/kuberagents/actions/workflows/kit.yml/badge.svg" alt="kit tests"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3ddc97" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/node-22%2B-7c5cff" alt="Node 22 or newer">
-  <img src="https://img.shields.io/badge/dependencies-none-7c5cff" alt="No dependencies">
-</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/stats-dark.svg">

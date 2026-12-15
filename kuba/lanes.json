@@ -36,7 +36,6 @@
     ".github/**",
     "docs/SPEC.md",
     "docs/ARCHITECTURE.md",
-    "events/**",
     "docs/EVENT.md",
     ".env.example",
     "docs/features.json",

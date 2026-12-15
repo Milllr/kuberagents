@@ -1,6 +1,6 @@
 # Event
 
-Copy this file to events/<event>.md the day before and fill it in from the hacker package. When hacking starts, copy that file back here in the hack repo. events/hackwestern13.md is a filled in one.
+Fill this in from the hacker package. Every agent reads it for the clock and the rules.
 
 ## Basics
 

@@ -2,7 +2,29 @@
 
 A template repo for building a whole app fast with a team of any size, any AI agent and an autonomous builder. The team brainstorms the entire app once, the plan becomes a task graph on GitHub, and from then on the builder and any teammates work the same board until every feature is built, reviewed, merged and polished. Anyone can drop off at any time (sleep, out of usage, laptop dead) and their work is picked up where they left it.
 
-It holds no application code: only the shared brain, guard rails and workflow scripts, so it is safe to set up before hacking starts. First used at Hack Western 13 (events/hackwestern13.md).
+It holds no application code: only the shared brain, guard rails and workflow scripts, so it is safe to set up before hacking starts. First used at Hack Western 13.
+
+## Cheat sheet
+
+The live demo in docs/SPEC.md decides every tradeoff. Event times and rules live in docs/EVENT.md.
+
+1. **Grill:** everyone at one screen, `/spec <idea>`. Answer every round until nothing is left to guess. `node kuba phase plan` refuses while a question is open.
+2. **Plan:** `/plan`, approve the task graph, then `node kuba phase build` (it refuses while a feature has no task).
+3. **Build:** `node kuba build` on the laptop that stays plugged in. Everyone else runs `node kuba next`, works the task with their agent, then `/ship`. After it merges: `node kuba done <issue>`, then `node kuba next` again.
+
+| Situation | Do this |
+| --- | --- |
+| A new teammate | `node kuba invite <github user>`, and they paste the line it prints |
+| Going to sleep or out of usage | `/handoff`, then `node kuba release <issue>` |
+| Back after a stall | `node kuba keep <issue>` |
+| Pause or stop the builder | `node kuba pause` or `node kuba pause --now`, then `node kuba resume`. From a phone: the `builder:paused` and `builder:stop` labels on the pinned `kuba control` issue |
+| The brief says contracts changed, or the queue kicked a PR back | `/sync`, fix, `/ship` |
+| You need a file outside your lane | Stop and say so, or `/contract` for a shape |
+| The plan does not answer a question | Do not guess: `/grill-me <the question>` with whoever owns it |
+| You corrected an agent | Make it a check: a ban in `rules.bans` or a test |
+| Not on Claude Code | `node kuba setup --agent codex` (any name from `node kuba agents`); slash commands are .claude/skills/<name>/SKILL.md |
+
+/plan adds what this project needs below it: how to run each part, what CI runs and where keys live. Never type a key into a file or a chat.
 
 ## How a project runs
 
@@ -31,7 +53,7 @@ Agents copy whatever the codebase already does, so the kit makes the good path t
 
 `node kuba lint` checks only the lines a branch changed, so an existing codebase can adopt the rules without a cleanup first; `node kuba lint --all` checks every file. The same check runs in `node kuba ship` and in CI on every pull request, and in Claude Code also after every edit and before the agent may stop.
 
-The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. Measured against the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules, it reports the same 103,253 comment lines, and against Python's tokenizer on the Python 3.13 standard library (588 files) the same 50,424. `node kuba/test/compare-comments.ts <folder>` runs that comparison on any folder; the JavaScript half needs the typescript package, version 5 or 6, installed there or where you run it.
+The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. Measured against the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules, it reports the same 103,253 comment lines, and against Python's tokenizer on the Python 3.13 standard library (588 files) the same 50,424.
 
 | Key in `rules` | Default | Meaning |
 | --- | --- | --- |
@@ -65,12 +87,12 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 
 ## Requirements (each laptop)
 
-* Node 22 or newer, and Git 2.31 or newer
+* Node 22.18 or newer, and Git 2.31 or newer
 * The GitHub CLI, logged in (`gh auth login`)
 * An AI coding agent. Claude Code 2.1.259 or newer is the default: macOS, Linux or WSL `curl -fsSL https://claude.ai/install.sh | bash`, Windows PowerShell `irm https://claude.ai/install.ps1 | iex`. Any agent under [Any AI agent](#any-ai-agent) works too.
 * On Windows, git comes from Git for Windows, which also runs the git hooks. Claude Code uses its Git Bash when it finds it, and PowerShell otherwise.
 
-Inside a clone: `node kuba setup` checks all of this and installs the git hooks, `node kuba agents` lists the agents and which ones are installed, `node kuba selftest` checks the hooks, lanes, scheduling, takeovers, agent adapters, code rules and Windows command quoting, and `node kuba simulate` runs the whole builder loop against a fake GitHub and a fake agent. Open your agent once in the repo folder to accept its workspace trust prompt.
+Inside a clone: `node kuba join` is the one command a new teammate needs: it runs `node kuba setup`, which checks all of this and installs the git hooks, asks which installed agent they want, and opens it on the best ready task. `node kuba invite <github user>` adds them to the repo and prints the line they paste to get there. Beyond that, `node kuba agents` lists the agents and which ones are installed, `node kuba selftest` checks the hooks, lanes, scheduling, takeovers, agent adapters, code rules and Windows command quoting, and `node kuba simulate` runs the whole builder loop against a fake GitHub and a fake agent. Open your agent once in the repo folder to accept its workspace trust prompt.
 
 ## Commands
 
@@ -79,6 +101,8 @@ Inside a clone: `node kuba setup` checks all of this and installs the git hooks,
 | Command | What it does |
 | --- | --- |
 | `setup [--agent x]` | Checks tools, logins, git identity and your agent; turns on rerere, pull rebase and fetch prune and installs the git hooks for this repo; `--agent` picks your agent |
+| `invite <user>...` | Adds teammates to the repo with push access and prints one line for each: it accepts the invite, clones, and runs `join` |
+| `join [--agent x]` | For a new teammate: setup, pick an agent, then `next` |
 | `agents` | Lists every agent kuberagents can run, which are installed, and which one builds and reviews |
 | `selftest`, `simulate [--agent x] [--review-agent y]` | The kit's own checks, and the full builder loop against a fake GitHub and a fake agent that talks like the one you name |
 | `init <owner>/<repo>` | Creates the team repo from this template, sets merges, labels, the main ruleset with the merge queue, and the control issue |
@@ -120,9 +144,9 @@ In Claude Code these are slash commands and subagents. Every other agent reads t
 
 **Once, ever.** Keep this repo public and marked as a template. Create a free GitHub organization for your team, because the merge queue needs a public repo owned by an organization.
 
-**The day before.** Write events/<event>.md from docs/EVENT.md. Dry run: `node kuba init <org>/dryrun`, clone it, run `node kuba simulate`, create one issue labelled `lane:web`, `node kuba new <n>`, make a one line change, `/ship`, and watch the queue merge it. Delete the dry run repo. Everyone installs the requirements and runs `node kuba setup`.
+**The day before.** Dry run: `node kuba init <org>/dryrun`, clone it, run `node kuba simulate`, create one issue labelled `lane:web`, `node kuba new <n>`, make a one line change, `/ship`, and watch the queue merge it. Delete the dry run repo. Everyone installs the requirements and runs `node kuba setup`.
 
-**When hacking starts.** `node kuba init <org>/<name>`, clone, invite teammates, copy the event file to docs/EVENT.md, create issue 1 "Spec and plan" labelled `lane:integrator`, `node kuba new 1`, then `/spec <idea>` with everyone at one screen for the grill, and `/plan` in that session. When the plan is applied, run `node kuba phase build` and `node kuba build` on the laptop that stays plugged in. Everyone else runs `node kuba next`.
+**When hacking starts.** `node kuba init <org>/<name>`, clone, `node kuba invite <each teammate>` and send them their lines, fill in docs/EVENT.md from the hacker package, create issue 1 "Spec and plan" labelled `lane:integrator`, `node kuba new 1`, then `/spec <idea>` with everyone at one screen for the grill, and `/plan` in that session. When the plan is applied, run `node kuba phase build` and `node kuba build` on the laptop that stays plugged in. Everyone else runs `node kuba next`.
 
 ## Builder settings (kuba/config.json, `builder`)
 
@@ -131,6 +155,7 @@ In Claude Code these are slash commands and subagents. Every other agent reads t
 | `agent` | claude | The agent workers run with (see [Any AI agent](#any-ai-agent)) |
 | `reviewAgent` | empty | A different agent for reviews and audits; empty means the same one |
 | `workers` | 3 | Agent workers at once |
+| `workerMemoryGB` | 2 | Memory each worker may need. The builder runs no more workers than fit in the machine's memory with 2 GB left free; 0 turns the limit off |
 | `perLane` | 1 | Active tasks per lane, humans included |
 | `leaseMinutes` | 20 | Silence before the builder takes over someone else's issue |
 | `stallGraceMinutes` | 5 | Wait after a teammate's session stops on a limit |
@@ -193,10 +218,10 @@ Only Claude Code also has hooks around each tool call: lanes before an edit, the
 
 ## How it's tested
 
-* `node kuba selftest`: 235 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (236 on Windows, which adds a real .cmd round trip)
+* `node kuba selftest`: 242 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, invites, the code rules, log pruning and command quoting (243 on Windows, which adds a real .cmd round trip)
 * `node kuba simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
-* CI runs the self test and the simulation on Linux, macOS and Windows, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
-* No dependencies: one Node command line, git worktrees, GitHub and the agent you already use
+* CI type checks the kit with TypeScript 7 in strict mode, runs the self test and the simulation on Linux, macOS and Windows, on Node 22.18 and on the newest Node, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
+* Nothing to install: TypeScript that Node runs as it is, git worktrees, GitHub and the agent you already use
 
 ## How it compares
 
@@ -210,6 +235,8 @@ As of December 2026:
 
 ## Notes
 
+* The kit is TypeScript that Node runs directly: Node 22.18 and newer strip the types at load, so there is no build step and nothing to install, and the code uses only syntax Node can strip. kuba/index.js is the one JavaScript file, so an older Node prints which version to install instead of a syntax error. kuba/package.json pins TypeScript and the Node types for the type check in CI.
+* The builder keeps its footprint small: it deletes worker logs older than 3 days or beyond the newest 60, keeps the newest 50 stop events, removes each task's worktree when its PR merges, and fits the number of workers to the machine's memory.
 * The merge queue needs a public repo owned by a GitHub organization, which is free. On a personal repo, `node kuba init` falls back to a ruleset that requires branches to be up to date.
 * The builder spends the usage of the agent account signed in on the laptop that runs it.
 * Claude Code workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.

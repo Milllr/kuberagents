@@ -37,6 +37,7 @@ export type FakeDatabase = {
   runs: FakeRun[];
   reruns: string[];
   race?: { issue: number; login: string; done?: boolean };
+  collaborators?: string[];
 };
 
 export type AgentCall = { agent: string; kind: string; issue: string | undefined; resume: boolean; resumed: string | null; retried: boolean; at: number };

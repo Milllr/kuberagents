@@ -2,6 +2,7 @@ import { build } from './build.ts';
 import type { Command } from './command.ts';
 import { check, lanecheck, lint, runCommand } from './checks.ts';
 import { githook, heartbeat, stall } from './internal.ts';
+import { invite, join } from './invite.ts';
 import { adopt, init, labels } from './repo.ts';
 import { agents, selftest, setup, simulate } from './machine.ts';
 import { plan } from './plan.ts';
@@ -9,7 +10,7 @@ import { done, keep, newTask, next, release, ship, status, sync } from './task.t
 import { brief, lanes, pause, phase, resume, standup } from './team.ts';
 
 const ORDERED: Command[] = [
-  setup, agents, selftest, simulate, init, adopt, labels,
+  setup, invite, join, agents, selftest, simulate, init, adopt, labels,
   phase, plan, build, pause, resume,
   next, newTask, sync, ship, done, release, keep,
   status, standup, lanes, brief,

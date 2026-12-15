@@ -19,7 +19,7 @@ import { keepAwake } from './awake.ts';
 import * as prompts from './prompts.ts';
 import { AUDIT_SCHEMA, REVIEW_SCHEMA, type AuditReport, type ReviewVerdict } from './schemas.ts';
 import type { BuilderState, IssueTask, Stage, Task } from './state.ts';
-import { HALTING_OUTCOMES, startWorker, stopWorker, summarizeRun, workerAlive } from './worker.ts';
+import { HALTING_OUTCOMES, pruneLogs, startWorker, stopWorker, summarizeRun, workerAlive } from './worker.ts';
 
 const KIT_COMMENT = new RegExp(`^(${Object.values(MARKERS).map((marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`);
 
@@ -35,6 +35,7 @@ const TAKEN_BACK_GRACE_MS = 180_000;
 const OTHER_BUILDER_FRESH_MS = 10 * 60_000;
 const EMPTY_STATE: BuilderState = { tasks: {}, audit: null, mergedSinceAudit: 0, cleanAudits: 0, blockedRetries: {}, lastAuditAt: 0, auditFailures: 0, auditRetryAt: 0 };
 const RETRIES_BEFORE_PEOPLE = 2;
+const MEMORY_KEPT_FREE_GB = 2;
 
 function backoffMinutes(attempt: number): number {
   return BACKOFF_MINUTES[Math.min(Math.max(attempt, 1), BACKOFF_MINUTES.length) - 1] ?? 30;
@@ -644,6 +645,18 @@ export class Builder {
     return 'stopped';
   }
 
+  workerLimit(): number {
+    const { workers, workerMemoryGB } = this.settings;
+    if (workerMemoryGB <= 0) return workers;
+    const fits = Math.floor((os.totalmem() / 1024 ** 3 - MEMORY_KEPT_FREE_GB) / workerMemoryGB);
+    return Math.max(1, Math.min(workers, fits));
+  }
+
+  pruneLogs(): void {
+    const inUse = new Set([...Object.values(this.state.tasks), ...(this.state.audit ? [this.state.audit] : [])].flatMap((task) => (task.logFile ? [task.logFile] : [])));
+    pruneLogs(path.join(this.dir, 'logs'), inUse);
+  }
+
   describe(task: Task): string {
     if (workerAlive(task)) return 'working';
     return task.retryAt ? 'waiting to retry' : 'idle';
@@ -734,7 +747,8 @@ export class Builder {
       this.postBoard(control, `paused (${CONTROL.paused}): finishing current tasks, starting nothing new.`);
       return 'paused';
     }
-    let slots = this.settings.workers - Object.values(this.state.tasks).filter((task) => task.stage !== 'merging').length;
+    this.pruneLogs();
+    let slots = this.workerLimit() - Object.values(this.state.tasks).filter((task) => task.stage !== 'merging').length;
     slots -= this.takeOver(open, slots);
     this.startNew(open, slots);
     this.maybeAudit(open);
@@ -786,7 +800,9 @@ export class Builder {
     };
     process.once('SIGINT', exitOnSignal);
     process.once('SIGTERM', exitOnSignal);
-    log(`builder started in ${this.root} with ${this.agentNames()}`);
+    const limit = this.workerLimit();
+    const room = limit < this.settings.workers ? ` (${Math.round(os.totalmem() / 1024 ** 3)} GB of memory fits ${limit} of the ${this.settings.workers} set in builder.workers)` : '';
+    log(`builder started in ${this.root} with ${this.agentNames()}, ${limit} worker(s) at a time${room}`);
     try {
       for (;;) {
         let outcome: CycleResult;

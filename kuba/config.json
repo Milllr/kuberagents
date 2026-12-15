@@ -7,6 +7,7 @@
   "devPortBase": 3000,
   "builder": {
     "workers": 3,
+    "workerMemoryGB": 2,
     "perLane": 1,
     "leaseMinutes": 20,
     "stallGraceMinutes": 5,

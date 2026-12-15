@@ -72,7 +72,7 @@ function seedRepository(folder: string, agent: string): { origin: string; main: 
   fs.copyFileSync(path.join(KIT, 'kuba', 'test', 'fixture-lanes.json'), path.join(main, 'kuba', 'lanes.json'));
   const configFile = path.join(main, 'kuba', 'config.json');
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-  const builder = { ...config.builder, workers: 4, perLane: 1, idleAuditMinutes: 0, keepAwake: false, maxAttempts: 4 };
+  const builder = { ...config.builder, workers: 4, workerMemoryGB: 0, perLane: 1, idleAuditMinutes: 0, keepAwake: false, maxAttempts: 4 };
   const agents = agent === 'mine' ? { mine: CUSTOM_AGENT } : {};
   fs.writeFileSync(configFile, JSON.stringify({ ...config, setup: '', check: 'node --version', quickCheck: '', format: '', dev: '', builder, agents }, null, 2));
   git(['config', 'user.email', 'sim@example.com'], main);

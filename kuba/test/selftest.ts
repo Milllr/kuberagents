@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Builder } from '../builder/builder.ts';
 import { conflictPrompt } from '../builder/prompts.ts';
 import type { Task } from '../builder/state.ts';
-import { summarizeRun, workerAlive } from '../builder/worker.ts';
+import { pruneLogs, summarizeRun, workerAlive } from '../builder/worker.ts';
 import { COMMANDS } from '../cli/commands.ts';
 import { BUILT_IN_AGENTS, READ_PROMPT_FILE, SCHEMA_FILE, agentProblems, chooseAgent, outcomeOf, resolveAgent, runArgs, stageRun, strictSchema, verdictFrom, type Agent, type AgentConfig, type RunOutcome } from '../core/agents.ts';
 import { findComments, isDirective, isGenerated, languageOf } from '../core/comments.ts';
@@ -388,6 +388,22 @@ function githubForks(expect: Expect, folder: string) {
   }
 }
 
+function teammates(expect: Expect, folder: string) {
+  const place = path.join(folder, 'invite');
+  fs.mkdirSync(place, { recursive: true });
+  execFileSync('git', ['init', '-q', place]);
+  const database = path.join(place, 'gh.json');
+  fs.writeFileSync(database, JSON.stringify({ me: 'me', seq: 0, collaborators: ['bob'] }));
+  const kuba = (...args: string[]) => spawnSync(process.execPath, [path.join(KIT, 'kuba'), ...args], { cwd: place, encoding: 'utf8', env: { ...process.env, KUBA_GH: path.join(KIT, 'kuba', 'test', 'fake-gh.ts'), KUBA_FAKE_DB: database } });
+  const invited = kuba('invite', 'alice', 'bob', 'ghost');
+  const out = `${invited.stdout}${invited.stderr}`;
+  expect('invite: a new teammate gets one line that accepts, clones and joins', out.includes('gh api -X PATCH user/repository_invitations/1 && gh repo clone team/hack && cd hack && node kuba join'));
+  expect('invite: someone with access already just clones and joins', out.includes('  gh repo clone team/hack && cd hack && node kuba join'));
+  expect('invite: an unknown user is named and the command fails', out.includes('ghost: GitHub has no user named ghost') && invited.status === 1);
+  const wrong = kuba('invite', 'not a name');
+  expect('invite: a username GitHub would not allow is refused before any call', wrong.status !== 0 && wrong.stderr.includes('is not a GitHub username'));
+}
+
 function shipping(expect: Expect, folder: string) {
   const place = path.join(folder, 'ship');
   fs.mkdirSync(place);
@@ -460,6 +476,23 @@ function builderSteps(expect: Expect, folder: string) {
     return steps.join(' | ');
   };
   expect('builder: a CI fix that changed nothing reruns the failed checks', advance() === 'rerun | save');
+  const limit = (workerMemoryGB: number) => Builder.prototype.workerLimit.call({ settings: { workers: 3, workerMemoryGB } } as unknown as Builder);
+  expect('builder: workers never outgrow the memory of the machine, and 0 turns that limit off', limit(0) === 3 && limit(1_000_000) === 1);
+  const logs = path.join(place, 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const old = new Date(Date.now() - 4 * 24 * 3600e3);
+  const written = Array.from({ length: 64 }, (_, index) => {
+    const file = path.join(logs, `web_${index}-build-${index}.log`);
+    fs.writeFileSync(file, 'x');
+    fs.writeFileSync(`${file}.exit`, '{}');
+    const at = index < 2 ? old : new Date(Date.now() - index * 1000);
+    fs.utimesSync(file, at, at);
+    return file;
+  });
+  const running = written[0] ?? '';
+  const removed = pruneLogs(logs, new Set([running]));
+  const left = fs.readdirSync(logs).filter((name) => name.endsWith('.log'));
+  expect('builder: old worker logs are pruned with their exit records, never the log of a running worker', removed === 3 && left.length === 61 && fs.existsSync(running) && !fs.existsSync(`${written[1]}.exit`));
   const note = path.join(repo, '.kuba', 'blocked.md');
   fs.mkdirSync(path.dirname(note), { recursive: true });
   fs.writeFileSync(note, 'CI needs a secret nobody has added yet.');
@@ -754,7 +787,7 @@ function hooks(expect: Expect, folder: string) {
 function codeFiles(folder: string): string[] {
   return fs.readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
     const full = path.join(folder, entry.name);
-    if (entry.isDirectory()) return entry.name === 'worktrees' ? [] : codeFiles(full);
+    if (entry.isDirectory()) return entry.name === 'worktrees' || entry.name === 'node_modules' ? [] : codeFiles(full);
     return languageOf(entry.name) ? [full] : [];
   });
 }
@@ -780,9 +813,9 @@ async function removeWhenUnlocked(folder: string): Promise<void> {
   }
 }
 
-const SECTIONS = [globsAndLanes, scheduling, runSummaries, agentAdapters, attribution, gitGuards, reviewUndo, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, shipping, conflictPrompts, builderSteps, hooks, kitHygiene];
+const SECTIONS = [globsAndLanes, scheduling, runSummaries, agentAdapters, attribution, gitGuards, reviewUndo, commentScanner, lintRules, launching, batchRoundTrip, metadata, specGates, configFiles, githubForks, teammates, shipping, conflictPrompts, builderSteps, hooks, kitHygiene];
 
-export async function runSelftest() {
+export async function runSelftest(): Promise<boolean> {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'kuba-selftest-'));
   let total = 0;
   let failures = 0;

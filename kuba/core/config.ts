@@ -13,6 +13,7 @@ export function isCommandKey(value: string | undefined): value is CommandKey {
 
 const BUILDER_DEFAULTS = Object.freeze({
   workers: 3,
+  workerMemoryGB: 2,
   perLane: 1,
   leaseMinutes: 20,
   stallGraceMinutes: 5,

@@ -295,6 +295,17 @@ export class GitHub {
     ]);
   }
 
+  addCollaborator(login: string): { ok: true; invitation: number | null } | { ok: false; err: string } {
+    const added = this.call(['api', '-X', 'PUT', `repos/{owner}/{repo}/collaborators/${login}`, '-f', 'permission=push']);
+    if (!added.ok) return { ok: false, err: /HTTP 404/.test(added.err) ? `GitHub has no user named ${login}` : added.err.split('\n')[0] || 'GitHub refused the invite' };
+    try {
+      const invitation = JSON.parse(added.out || 'null') as { id?: number } | null;
+      return { ok: true, invitation: invitation?.id ?? null };
+    } catch {
+      return { ok: true, invitation: null };
+    }
+  }
+
   hasRuleset(name: string): boolean {
     const result = this.call(['api', 'repos/{owner}/{repo}/rulesets', '--jq', `[.[] | select(.name == "${name}")] | length`]);
     return result.ok && result.out !== '0';

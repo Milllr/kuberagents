@@ -112,6 +112,18 @@ function api(): void {
   if (comments) return print(page(database.comments.filter((comment) => comment.issue === Number(comments[1])), target));
   const events = /issues\/(\d+)\/events/.exec(target);
   if (events) return print(page(database.events.filter((event) => event.issue === Number(events[1])), target));
+  const collaborator = /collaborators\/([^/]+)$/.exec(target)?.[1];
+  if (collaborator) {
+    if (collaborator === 'ghost') {
+      process.stderr.write('gh: Not Found (HTTP 404)\n');
+      return process.exit(1);
+    }
+    database.collaborators ??= [];
+    const known = database.collaborators.includes(collaborator);
+    if (!known) database.collaborators.push(collaborator);
+    save();
+    return print(known ? '' : { id: ++database.seq, invitee: { login: collaborator } });
+  }
   const edited = /issues\/comments\/(\d+)/.exec(target);
   if (edited) {
     const comment = database.comments.find((entry) => entry.id === Number(edited[1]));

@@ -3,13 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { outcomeOf, type Agent, type Located, type RunOutcome } from '../core/agents.ts';
-import { readJSON, readText } from '../core/files.ts';
+import { readJSON, readText, staleFiles } from '../core/files.ts';
 import { killTree, pidAlive, type Env } from '../core/proc.ts';
 import type { Task } from './state.ts';
 
 const RUNNER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'runner.ts');
 const STALE_BEAT_MS = 60_000;
 const START_GRACE_MS = 20_000;
+const LOGS_KEPT = 60;
+const LOG_DAYS = 3;
 
 export const HALTING_OUTCOMES: ReadonlySet<string> = new Set(['limited', 'account', 'wrong-mode']);
 
@@ -43,6 +45,12 @@ export function workerAlive(task: Task): boolean {
 export function stopWorker(task: Task): void {
   killTree(task.pid ?? undefined);
   task.pid = null;
+}
+
+export function pruneLogs(folder: string, inUse: ReadonlySet<string>): number {
+  const stale = staleFiles(folder, { keep: LOGS_KEPT, maxAgeMs: LOG_DAYS * 24 * 3600e3, matching: (name) => name.endsWith('.log') }).filter((file) => !inUse.has(file));
+  for (const file of stale) for (const suffix of ['', '.exit', '.alive']) fs.rmSync(`${file}${suffix}`, { force: true });
+  return stale.length;
 }
 
 export function summarizeRun(logFile: string | undefined, agent: Agent, expectedMode = 'auto'): RunOutcome & { log: string } {

@@ -70,6 +70,27 @@ export function removeQuietly(target: string): boolean {
   }
 }
 
+export function staleFiles(folder: string, { keep, maxAgeMs, matching = () => true }: { keep: number; maxAgeMs: number; matching?: (name: string) => boolean }): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(folder).filter(matching);
+  } catch {
+    return [];
+  }
+  const now = Date.now();
+  const aged = names
+    .map((name) => {
+      const file = path.join(folder, name);
+      try {
+        return { file, at: fs.statSync(file).mtimeMs };
+      } catch {
+        return { file, at: 0 };
+      }
+    })
+    .sort((a, b) => b.at - a.at);
+  return aged.filter((entry, index) => index >= keep || now - entry.at > maxAgeMs).map((entry) => entry.file);
+}
+
 export function copyTree(source: string, destination: string, keep: (file: string) => boolean = () => true): void {
   for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
     const from = path.join(source, entry.name);

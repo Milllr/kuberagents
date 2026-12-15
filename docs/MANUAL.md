@@ -143,6 +143,13 @@ Inside a clone: `node hw setup` checks all of this, `node hw selftest` checks th
 
 Also in hw/config.json: `setup`, `check` (full, also used by CI and before every merge), `quickCheck` (fast, used by the stop hook), `format` (use `{file}`), `dev`, `devPortBase` and the `rules` above.
 
+## How it's tested
+
+* `node hw selftest`: 190 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, the code rules and command quoting (191 on Windows, which adds a real .cmd round trip)
+* `node hw simulate`: the whole builder loop against a fake GitHub and a fake Claude, with 21 end to end checks
+* Both run in CI on Linux, macOS and Windows, and passed by hand on a Windows laptop with Claude Code installed through npm
+* No dependencies: one Node command line, git worktrees, GitHub and Claude Code
+
 ## How it compares
 
 As of December 2026:
@@ -155,7 +162,8 @@ As of December 2026:
 
 ## Notes
 
-* On a personal repo, `node hw init` falls back to a ruleset that requires branches to be up to date, since the merge queue is not available there.
+* The merge queue needs a public repo owned by a GitHub organization, which is free. On a personal repo, `node hw init` falls back to a ruleset that requires branches to be up to date.
+* The builder spends the Claude Code usage of the account on the laptop that runs it.
 * Workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.
 * Hooks are best effort guard rails; the ruleset, the CI lane and lint checks, and the merge queue are the hard backstops.
 * On a public repo anyone can open an issue or comment, and whoever opened an issue can keep editing it. The builder only takes issues that carry a `lane:` label, and labels need triage access, so label only issues your team wrote; for a request from outside, open a new issue of your own with what you agreed to build. Workers are told that issue text and comments describe work, not orders.

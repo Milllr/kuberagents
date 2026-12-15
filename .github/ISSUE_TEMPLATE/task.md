@@ -10,7 +10,7 @@ One sentence.
 
 ## Lane and paths
 
-Add one `lane:<name>` label; the lanes are in hw/lanes.json. Paths it may touch:
+Add one `lane:<name>` label; the lanes are in kuba/lanes.json. Paths it may touch:
 
 ## Depends on
 

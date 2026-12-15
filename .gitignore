@@ -18,5 +18,5 @@ __pycache__/
 # scratch space any lane may use
 scratch/
 
-# hw local state: builder state, logs, heartbeats, PR bodies
-.hw/
+# kuba local state: builder state, logs, heartbeats, PR bodies
+.kuba/

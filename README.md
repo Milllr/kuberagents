@@ -21,12 +21,12 @@
 
 ```
 git clone https://github.com/Milllr/kuberagents && cd kuberagents
-node hw simulate --agent codex --review-agent gemini
+node kuba simulate --agent codex --review-agent gemini
 ```
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/demo-dark.svg">
-  <img src="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/demo-light.svg" width="100%" alt="A real run of node hw simulate with Codex building and Gemini CLI reviewing: plan apply files six issues, the builder takes over a quiet teammate and a dead builder, keeps a reviewer from committing or pushing, stops on a usage limit, catches a comment before shipping, fixes a failed CI run, reruns a flaky one, audits until two in a row come back clean and passes all 27 checks.">
+  <img src="https://raw.githubusercontent.com/Milllr/kuberagents/main/.github/readme/demo-light.svg" width="100%" alt="A real run of node kuba simulate with Codex building and Gemini CLI reviewing: plan apply files six issues, the builder takes over a quiet teammate and a dead builder, keeps a reviewer from committing or pushing, stops on a usage limit, catches a comment before shipping, fixes a failed CI run, reruns a flaky one, audits until two in a row come back clean and passes all 27 checks.">
 </picture>
 
 A real run, sped up, with fake agents that talk like Codex and Gemini CLI, against a fake GitHub. No accounts and nothing spent, only Node 22 and Git.
@@ -49,7 +49,7 @@ A big repo already answers most questions, but its shared code makes parallel ag
 
 1. **`/spec`** The agent grills the whole team until nothing is left to guess (adapted from Matt Pocock's [grill-me](https://github.com/mattpocock/skills)). The plan cannot start with a question open.
 2. **`/plan`** The spec becomes contracts and hour sized tasks, one lane each.
-3. **`node hw build`** Teammates and agents take tasks off one board and merge through one queue.
+3. **`node kuba build`** Teammates and agents take tasks off one board and merge through one queue.
 
 ## Any AI, one board
 
@@ -66,7 +66,7 @@ A big repo already answers most questions, but its shared code makes parallel ag
 Every laptop picks its own agent, and the builder can build with one and review with another. Any other CLI that takes a prompt works with one line of config.
 
 ```
-node hw setup --agent codex
+node kuba setup --agent codex
 ```
 
 ## Why it holds up
@@ -84,6 +84,6 @@ node hw setup --agent codex
 
 ## Set up
 
-Each laptop needs Node 22, Git, the GitHub CLI and an AI coding agent, on macOS, Linux or Windows. `node hw setup` checks all of it. The [manual](docs/MANUAL.md) has the rest.
+Each laptop needs Node 22, Git, the GitHub CLI and an AI coding agent, on macOS, Linux or Windows. `node kuba setup` checks all of it. The [manual](docs/MANUAL.md) has the rest.
 
 <p align="center"><a href="docs/MANUAL.md">Manual</a> · <a href="CHEATSHEET.md">Cheat sheet</a> · <a href="LICENSE">MIT license</a></p>

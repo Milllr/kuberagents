@@ -30,8 +30,8 @@
       "Bash(gh pr merge --auto --squash)",
       "Bash(gh run list *)",
       "Bash(gh run view *)",
-      "Bash(node hw *)",
-      "Bash(node hw/hw.mjs *)",
+      "Bash(node kuba *)",
+      "Bash(node kuba/kuba.ts *)",
       "Bash(gh issue create *)",
       "Bash(gh issue edit *)",
       "Bash(npm install)",
@@ -53,9 +53,8 @@
       "Bash(git reset --hard *)",
       "Bash(git clean *)",
       "Bash(gh repo delete *)",
-      "Bash(node hw done *)",
-      "Bash(node hw/hw.mjs done *)",
-      "Bash(./hw.sh done *)"
+      "Bash(node kuba done *)",
+      "Bash(node kuba/kuba.ts done *)"
     ]
   },
   "hooks": {
@@ -66,7 +65,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/session_brief.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/session_brief.ts"
             ],
             "timeout": 20
           }
@@ -81,7 +80,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/lane_guard.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/lane_guard.ts"
             ],
             "timeout": 15
           }
@@ -94,7 +93,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/git_guard.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/git_guard.ts"
             ],
             "timeout": 15
           }
@@ -109,7 +108,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/after_edit.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/after_edit.ts"
             ],
             "timeout": 30
           }
@@ -121,7 +120,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/heartbeat.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/heartbeat.ts"
             ],
             "timeout": 10
           }
@@ -135,7 +134,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop_check.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/stop_check.ts"
             ],
             "timeout": 180
           }
@@ -149,7 +148,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/heartbeat.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/heartbeat.ts"
             ],
             "timeout": 10
           }
@@ -163,7 +162,7 @@
             "type": "command",
             "command": "node",
             "args": [
-              "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop_failure.mjs"
+              "${CLAUDE_PROJECT_DIR}/kuba/hooks/stop_failure.ts"
             ],
             "timeout": 10
           }

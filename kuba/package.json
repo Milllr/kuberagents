@@ -1,0 +1,9 @@
+{
+  "name": "kuba",
+  "private": true,
+  "type": "module",
+  "main": "kuba.ts",
+  "engines": {
+    "node": ">=22.18"
+  }
+}

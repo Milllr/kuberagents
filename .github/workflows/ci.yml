@@ -37,16 +37,16 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
-        run: node hw lanecheck "origin/$BASE_REF" "$HEAD_REF"
+        run: node kuba lanecheck "origin/$BASE_REF" "$HEAD_REF"
 
       - name: Code rules
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: node hw lint "origin/$BASE_REF"
+        run: node kuba lint "origin/$BASE_REF"
 
       - name: Setup
-        run: node hw run setup
+        run: node kuba run setup
 
       - name: Check
-        run: node hw run check
+        run: node kuba run check

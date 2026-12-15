@@ -3,20 +3,16 @@ name: kit
 on:
   pull_request:
     paths:
-      - 'hw/**'
+      - 'kuba/**'
       - '.claude/**'
       - 'AGENTS.md'
-      - 'hw.sh'
-      - 'hw.cmd'
       - '.github/workflows/kit.yml'
   push:
     branches: [main, master]
     paths:
-      - 'hw/**'
+      - 'kuba/**'
       - '.claude/**'
       - 'AGENTS.md'
-      - 'hw.sh'
-      - 'hw.cmd'
       - '.github/workflows/kit.yml'
   workflow_dispatch:
 
@@ -30,7 +26,7 @@ concurrency:
 jobs:
   kit:
     name: kit (${{ matrix.os }}, node ${{ matrix.node }})
-    if: github.event.repository.is_template || vars.HW_KIT_TESTS == 'true'
+    if: github.event.repository.is_template || vars.KUBA_KIT_TESTS == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -51,17 +47,17 @@ jobs:
           node-version: ${{ matrix.node }}
 
       - name: Self test
-        run: node hw selftest
+        run: node kuba selftest
 
       - name: Simulation with Claude Code
-        run: node hw simulate
+        run: node kuba simulate
 
       - name: Simulation with Codex, reviews by Gemini CLI
-        run: node hw simulate --agent codex --review-agent gemini
+        run: node kuba simulate --agent codex --review-agent gemini
 
   agents:
     name: simulation (${{ matrix.agent }})
-    if: github.event.repository.is_template || vars.HW_KIT_TESTS == 'true'
+    if: github.event.repository.is_template || vars.KUBA_KIT_TESTS == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -78,4 +74,4 @@ jobs:
           node-version: 22
 
       - name: Simulation
-        run: node hw simulate --agent ${{ matrix.agent }}
+        run: node kuba simulate --agent ${{ matrix.agent }}

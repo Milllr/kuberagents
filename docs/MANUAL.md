@@ -6,11 +6,11 @@ It holds no application code: only the shared brain, guard rails and workflow sc
 
 ## How a project runs
 
-**1. The grill (whole team, one screen).** `/spec <idea>` starts by grilling the team: the agent maps every decision the app needs as a tree and asks it in rounds, each question with its recommended answer, until every decision is made or assigned to someone. Then it writes docs/SPEC.md, docs/features.json (each feature with acceptance steps and the unit tests that prove it), docs/UI.md with a static HTML mockup per screen in docs/ui/, docs/FLOWS.md and docs/ARCHITECTURE.md, and proposes the lanes, the commands and the banned patterns for the stack. `node hw phase plan` will not move on while the spec has an open question or a feature has no acceptance steps or tests.
+**1. The grill (whole team, one screen).** `/spec <idea>` starts by grilling the team: the agent maps every decision the app needs as a tree and asks it in rounds, each question with its recommended answer, until every decision is made or assigned to someone. Then it writes docs/SPEC.md, docs/features.json (each feature with acceptance steps and the unit tests that prove it), docs/UI.md with a static HTML mockup per screen in docs/ui/, docs/FLOWS.md and docs/ARCHITECTURE.md, and proposes the lanes, the commands and the banned patterns for the stack. `node kuba phase plan` will not move on while the spec has an open question or a feature has no acceptance steps or tests.
 
-**2. Plan.** `/plan` writes the contracts (routes, shapes, schema, mocks) and breaks every feature into hour sized tasks inside one lane each, ordered skeleton first, then the demo path, then the rest, then polish. `node hw plan apply` checks the whole plan, then turns it into GitHub issues with dependencies. `node hw phase build` will not start the build while a feature has no task.
+**2. Plan.** `/plan` writes the contracts (routes, shapes, schema, mocks) and breaks every feature into hour sized tasks inside one lane each, ordered skeleton first, then the demo path, then the rest, then polish. `node kuba plan apply` checks the whole plan, then turns it into GitHub issues with dependencies. `node kuba phase build` will not start the build while a feature has no task.
 
-**3. Build.** `node hw build` on one laptop starts the builder. It runs up to N agent workers at once (Claude Code unless you pick another agent), each in its own worktree on its own issue: build with unit tests, a fresh reviewer, fixes, then ship through the merge queue. Teammates join whenever they like with `node hw next`. When the board runs empty, an auditor compares the app with the plan and files whatever is missing or rough. The builder stops when every feature is done and two audits in a row find nothing left.
+**3. Build.** `node kuba build` on one laptop starts the builder. It runs up to N agent workers at once (Claude Code unless you pick another agent), each in its own worktree on its own issue: build with unit tests, a fresh reviewer, fixes, then ship through the merge queue. Teammates join whenever they like with `node kuba next`. When the board runs empty, an auditor compares the app with the plan and files whatever is missing or rough. The builder stops when every feature is done and two audits in a row find nothing left.
 
 ## Why the grill comes first
 
@@ -25,13 +25,13 @@ The gates make it stick: the plan cannot start with an open question, and the bu
 Agents copy whatever the codebase already does, so the kit makes the good path the only one that passes. The rules follow Lauren Tan's talk [All Code Is Slop (Except Mine)](https://www.youtube.com/watch?v=O_zcc6Xl12g) (AI Engineer CODE 2026): checks the agent cannot skip beat instructions it can ignore.
 
 * **No comments in code.** A comment usually stands in for a missing name, type, smaller function or test, and it goes stale the first time the code changes. Reasons go in the commit or the PR. Tool directives stay allowed: `eslint-disable`, `@ts-expect-error`, `# type: ignore`, `//go:build`, shebangs, license headers and the like.
-* **Banned patterns.** `rules.bans` in hw/config.json lists patterns the stack should not use, each with the fix in its message. Ban whatever needs judgment to use well, so no agent has to judge it.
+* **Banned patterns.** `rules.bans` in kuba/config.json lists patterns the stack should not use, each with the fix in its message. Ban whatever needs judgment to use well, so no agent has to judge it.
 * **Corrections become checks.** When a human corrects an agent, the fix is a ban or a test first, and a line under Gotchas in AGENTS.md only when it cannot be checked.
 * **Verification over prose.** Every task gets unit tests, a reviewer that did not write the code, the full check before it merges, and the merge queue. The builder will not start without a `check` command.
 
-`node hw lint` checks only the lines a branch changed, so an existing codebase can adopt the rules without a cleanup first; `node hw lint --all` checks every file. The same check runs in `node hw ship` and in CI on every pull request, and in Claude Code also after every edit and before the agent may stop.
+`node kuba lint` checks only the lines a branch changed, so an existing codebase can adopt the rules without a cleanup first; `node kuba lint --all` checks every file. The same check runs in `node kuba ship` and in CI on every pull request, and in Claude Code also after every edit and before the agent may stop.
 
-The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. Measured against the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules, it reports the same 103,253 comment lines, and against Python's tokenizer on the Python 3.13 standard library (588 files) the same 50,424. `node hw/test/compare-comments.mjs <folder>` runs that comparison on any folder; the JavaScript half needs the typescript package, version 5 or 6, installed there or where you run it.
+The comment scanner reads strings, template literals, regex literals, heredocs and raw strings the way each language does, in JavaScript and TypeScript (JSX and TSX included), Python, Go, Rust, Java, Kotlin, Scala, Swift, C, C++, C#, Objective C, Dart, Groovy, PHP, Ruby, Elixir, Lua, R, Zig, Solidity, Protobuf, shell, PowerShell, SQL, CSS, SCSS, Less, Vue, Svelte and Astro. Measured against the TypeScript compiler on the 8,463 JavaScript and TypeScript files in reup's node_modules, it reports the same 103,253 comment lines, and against Python's tokenizer on the Python 3.13 standard library (588 files) the same 50,424. `node kuba/test/compare-comments.ts <folder>` runs that comparison on any folder; the JavaScript half needs the typescript package, version 5 or 6, installed there or where you run it.
 
 | Key in `rules` | Default | Meaning |
 | --- | --- | --- |
@@ -42,23 +42,23 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 
 ## When people drop off
 
-* Every session sends a heartbeat to its issue every 5 minutes while it works and pushes a checkpoint commit every 10, so work is never only on one laptop. Claude Code sends them from its hooks. For other agents the builder sends them while its worker runs, and `node hw new` and `node hw next` send them while the worktree keeps changing and for 40 minutes after the last change.
-* If a teammate's Claude Code session stops on a usage limit, a hook marks their issue stalled and the builder takes it over after 5 minutes unless they come back. With other agents, run `node hw release <issue>` when you run out, or the builder takes over once the heartbeats stop for 20 minutes.
+* Every session sends a heartbeat to its issue every 5 minutes while it works and pushes a checkpoint commit every 10, so work is never only on one laptop. Claude Code sends them from its hooks. For other agents the builder sends them while its worker runs, and `node kuba new` and `node kuba next` send them while the worktree keeps changing and for 40 minutes after the last change.
+* If a teammate's Claude Code session stops on a usage limit, a hook marks their issue stalled and the builder takes it over after 5 minutes unless they come back. With other agents, run `node kuba release <issue>` when you run out, or the builder takes over once the heartbeats stop for 20 minutes.
 * If a teammate just goes quiet (sleep, dead laptop), the builder takes the issue over after 20 minutes without a heartbeat. The same goes for a task a builder on another laptop had when that builder went quiet.
-* `node hw release <issue>` hands an issue over right away. `node hw keep <issue>` cancels a pending takeover.
+* `node kuba release <issue>` hands an issue over right away. `node kuba keep <issue>` cancels a pending takeover.
 * The builder continues from the pushed branch, the commits and any /handoff note on the issue.
 
 ## Pause, resume and crashes
 
-* Anyone can pause from any laptop or the GitHub app on a phone, using labels on the pinned `hw control` issue: `builder:paused` finishes current tasks and starts nothing new, `builder:stop` saves work and stops every worker now. `node hw pause`, `node hw pause --now` and `node hw resume` do the same.
-* If the builder's laptop dies or restarts, run `node hw build` again. It reloads its state, reattaches to workers that are still running, and resumes interrupted agent sessions where they stopped.
+* Anyone can pause from any laptop or the GitHub app on a phone, using labels on the pinned `kuba control` issue: `builder:paused` finishes current tasks and starts nothing new, `builder:stop` saves work and stops every worker now. `node kuba pause`, `node kuba pause --now` and `node kuba resume` do the same.
+* If the builder's laptop dies or restarts, run `node kuba build` again. It reloads its state, reattaches to workers that are still running, and resumes interrupted agent sessions where they stopped.
 * If the builder's account hits a usage limit or a sign in problem, it stops, saves everything, and mentions you on the control issue with what to do. A rate limit that Claude Code retries on its own does not stop it.
-* One builder runs per repo. `node hw build` refuses to start while another laptop's builder posted to the control issue in the last 10 minutes. `--force` skips that check and the phase:build check, so use it only when the other builder is really gone.
+* One builder runs per repo. `node kuba build` refuses to start while another laptop's builder posted to the control issue in the last 10 minutes. `--force` skips that check and the phase:build check, so use it only when the other builder is really gone.
 * While it runs, the builder keeps the laptop awake on Windows, macOS and Linux. On a laptop, set closing the lid to do nothing when plugged in.
 
 ## Guard rails
 
-* **Lanes.** hw/lanes.json maps each lane to the folders it owns. Claude Code's hooks block edits outside the lane, a git hook refuses such commits from any agent, and CI fails any pull request that changes files outside its lane. Lanes are areas of the code, not people, so any number of teammates can work in parallel.
+* **Lanes.** kuba/lanes.json maps each lane to the folders it owns. Claude Code's hooks block edits outside the lane, a git hook refuses such commits from any agent, and CI fails any pull request that changes files outside its lane. Lanes are areas of the code, not people, so any number of teammates can work in parallel.
 * **Main is always green.** A ruleset requires a pull request, the `check` job and the merge queue. Git hooks refuse commits on main and pushes to main from any agent, and in Claude Code hooks and permission rules also block commits on main, pushes to main, force pushes, `reset --hard`, interactive rebases, `--no-verify`, hook overrides, discarding everyone's changes and admin merges.
 * **Every session gets a brief:** its lane, its issue, the last commits on main, the code rules, and a warning when contracts changed since the branch started.
 * **Quality gates:** unit tests for every acceptance step, the code rules on every changed line, in Claude Code a stop hook that runs the quick check before the agent may stop, a fresh reviewer before every merge, and CI in the merge queue.
@@ -70,11 +70,11 @@ The comment scanner reads strings, template literals, regex literals, heredocs a
 * An AI coding agent. Claude Code 2.1.259 or newer is the default: macOS, Linux or WSL `curl -fsSL https://claude.ai/install.sh | bash`, Windows PowerShell `irm https://claude.ai/install.ps1 | iex`. Any agent under [Any AI agent](#any-ai-agent) works too.
 * On Windows, git comes from Git for Windows, which also runs the git hooks. Claude Code uses its Git Bash when it finds it, and PowerShell otherwise.
 
-Inside a clone: `node hw setup` checks all of this and installs the git hooks, `node hw agents` lists the agents and which ones are installed, `node hw selftest` checks the hooks, lanes, scheduling, takeovers, agent adapters, code rules and Windows command quoting, and `node hw simulate` runs the whole builder loop against a fake GitHub and a fake agent. Open your agent once in the repo folder to accept its workspace trust prompt.
+Inside a clone: `node kuba setup` checks all of this and installs the git hooks, `node kuba agents` lists the agents and which ones are installed, `node kuba selftest` checks the hooks, lanes, scheduling, takeovers, agent adapters, code rules and Windows command quoting, and `node kuba simulate` runs the whole builder loop against a fake GitHub and a fake agent. Open your agent once in the repo folder to accept its workspace trust prompt.
 
 ## Commands
 
-`node hw <command>` works from the repo root on every system. `./hw.sh <command>` (macOS, Linux, Git Bash) and `.\hw <command>` (Windows) are shortcuts for the same thing. `node hw help` lists everything.
+`node kuba <command>` works from the repo root on every system. `node kuba help` lists everything.
 
 | Command | What it does |
 | --- | --- |
@@ -104,10 +104,10 @@ Inside a clone: `node hw setup` checks all of this and installs the git hooks, `
 | --- | --- | --- |
 | `/spec <idea>` | Phase 1 | Grills the whole team until nothing is left to guess, then writes the full plan |
 | `/grill-me [topic]` | Before any big decision | The grill on its own: rounds of questions with recommended answers until every branch is settled |
-| `/plan` | Phase 2 | Writes the contracts and the task graph, then `node hw plan apply` |
-| `/ship [hold]` | A human finishing a task | Lint, check, review, then `node hw ship` |
+| `/plan` | Phase 2 | Writes the contracts and the task graph, then `node kuba plan apply` |
+| `/ship [hold]` | A human finishing a task | Lint, check, review, then `node kuba ship` |
 | `/sync` | Contracts changed, or a pull request was kicked back | Rebase on main with safe conflict rules |
-| `/handoff` | Stuck, or stopping for now | Posts a structured note on the issue, then `node hw release` |
+| `/handoff` | Stuck, or stopping for now | Posts a structured note on the issue, then `node kuba release` |
 | `/contract` | A shape is missing | Proposes a contract change, or makes it in the integrator lane |
 | `/standup` | Every 3 hours | Summarizes merged, open, blocked, the builder and the demo path |
 | reviewer agent | Before every merge | Reviews the diff against the issue, SPEC, mockups, contracts and code rules |
@@ -120,11 +120,11 @@ In Claude Code these are slash commands and subagents. Every other agent reads t
 
 **Once, ever.** Keep this repo public and marked as a template. Create a free GitHub organization for your team, because the merge queue needs a public repo owned by an organization.
 
-**The day before.** Write events/<event>.md from docs/EVENT.md. Dry run: `node hw init <org>/dryrun`, clone it, run `node hw simulate`, create one issue labelled `lane:web`, `node hw new <n>`, make a one line change, `/ship`, and watch the queue merge it. Delete the dry run repo. Everyone installs the requirements and runs `node hw setup`.
+**The day before.** Write events/<event>.md from docs/EVENT.md. Dry run: `node kuba init <org>/dryrun`, clone it, run `node kuba simulate`, create one issue labelled `lane:web`, `node kuba new <n>`, make a one line change, `/ship`, and watch the queue merge it. Delete the dry run repo. Everyone installs the requirements and runs `node kuba setup`.
 
-**When hacking starts.** `node hw init <org>/<name>`, clone, invite teammates, copy the event file to docs/EVENT.md, create issue 1 "Spec and plan" labelled `lane:integrator`, `node hw new 1`, then `/spec <idea>` with everyone at one screen for the grill, and `/plan` in that session. When the plan is applied, run `node hw phase build` and `node hw build` on the laptop that stays plugged in. Everyone else runs `node hw next`.
+**When hacking starts.** `node kuba init <org>/<name>`, clone, invite teammates, copy the event file to docs/EVENT.md, create issue 1 "Spec and plan" labelled `lane:integrator`, `node kuba new 1`, then `/spec <idea>` with everyone at one screen for the grill, and `/plan` in that session. When the plan is applied, run `node kuba phase build` and `node kuba build` on the laptop that stays plugged in. Everyone else runs `node kuba next`.
 
-## Builder settings (hw/config.json, `builder`)
+## Builder settings (kuba/config.json, `builder`)
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ In Claude Code these are slash commands and subagents. Every other agent reads t
 | `model`, `reviewModel` | empty | Optional model overrides for workers and reviewers |
 | `takeover`, `keepAwake` | true | Turn takeovers or keep awake off |
 
-Also in hw/config.json: `setup`, `check` (full, also used by CI and before every merge), `quickCheck` (fast, used by the stop hook), `format` (use `{file}`), `dev`, `devPortBase`, the `rules` above and `agents`.
+Also in kuba/config.json: `setup`, `check` (full, also used by CI and before every merge), `quickCheck` (fast, used by the stop hook), `format` (use `{file}`), `dev`, `devPortBase`, the `rules` above and `agents`.
 
 ## Any AI agent
 
@@ -165,11 +165,11 @@ Each laptop can use a different agent, and the builder can build with one and re
 | Amp | `amp` | `amp -x --stream-json` with a settings file that allows its tools and turns its credit lines off, threads resume |
 | Factory Droid | `droid` | `droid exec --auto medium` with JSON output, sessions resume |
 | Goose | `goose` | `goose run` in auto mode with a named session; people start in chat mode |
-| Aider | `aider` | `aider --message-file --yes-always` with `node hw check` as its test command, its git hooks on and its credit lines off, chat history restored |
+| Aider | `aider` | `aider --message-file --yes-always` with `node kuba check` as its test command, its git hooks on and its credit lines off, chat history restored |
 
-Which one runs: `--agent` on the command, then `HW_AGENT`, then `git config hw.agent` on this laptop (`node hw setup --agent codex` sets it), then `builder.agent` in hw/config.json for the team, then Claude Code. `builder.reviewAgent` or `--review-agent` picks the reviewer.
+Which one runs: `--agent` on the command, then `KUBA_AGENT`, then `git config kuba.agent` on this laptop (`node kuba setup --agent codex` sets it), then `builder.agent` in kuba/config.json for the team, then Claude Code. `builder.reviewAgent` or `--review-agent` picks the reviewer.
 
-Any other command line agent goes under `agents` in hw/config.json:
+Any other command line agent goes under `agents` in kuba/config.json:
 
 ```json
 "agents": {
@@ -177,24 +177,24 @@ Any other command line agent goes under `agents` in hw/config.json:
 }
 ```
 
-`{prompt}` becomes an instruction to read .hw/prompt.md, `{promptFile}` its path, and without either the prompt goes on stdin. `{session}` is an id kuberagents keeps per task, and `{model}` the model setting. `output` is `plain`, where the exit code decides, or one of `claude`, `codex`, `gemini`, `opencode` and `copilot` for an agent that prints one of those event streams. `limit` and `account` are patterns for the text that means a usage limit or a sign in problem, `review` adds arguments for reviews and audits, and `interactive` sets the arguments `node hw new` opens it with.
+`{prompt}` becomes an instruction to read .kuba/prompt.md, `{promptFile}` its path, and without either the prompt goes on stdin. `{session}` is an id kuberagents keeps per task, and `{model}` the model setting. `output` is `plain`, where the exit code decides, or one of `claude`, `codex`, `gemini`, `opencode` and `copilot` for an agent that prints one of those event streams. `limit` and `account` are patterns for the text that means a usage limit or a sign in problem, `review` adds arguments for reviews and audits, and `interactive` sets the arguments `node kuba new` opens it with.
 
 What every agent gets:
 
 * The team rules in AGENTS.md. Claude Code reads it through CLAUDE.md, Gemini CLI and Qwen Code through .gemini and .qwen settings, Aider through `--read`, and the rest read AGENTS.md on their own. Prompts point every agent there too.
-* The session brief from `node hw brief`.
-* Git hooks in hw/githooks: commits outside the lane, on main or as an AI identity are refused, AI credit lines and dashes leave commit messages, and pushes to main are refused. `git config hw.guards false` turns them off for one clone, the kit's own repo for example.
+* The session brief from `node kuba brief`.
+* Git hooks in kuba/githooks: commits outside the lane, on main or as an AI identity are refused, AI credit lines and dashes leave commit messages, and pushes to main are refused. `git config kuba.guards false` turns them off for one clone, the kit's own repo for example.
 * Reviews that cannot change the work: the builder commits the work first, a review or audit run can neither commit nor push, and the builder undoes anything a reviewer leaves behind. An agent without a schema option is told the exact JSON to answer with, and a reply with more than one answer counts as none.
-* Heartbeats and checkpoints: the builder posts them for its workers, and `node hw new` and `node hw next` post them while the worktree changes.
+* Heartbeats and checkpoints: the builder posts them for its workers, and `node kuba new` and `node kuba next` post them while the worktree changes.
 
-Two agents need a note. Codex keeps .git read only inside its sandbox, so its commits and rebases go through its own automatic reviewer; set `builder.permissionMode` to `bypassPermissions` to run it without the sandbox. Aider cannot run shell commands unattended, so the builder puts the issue and its comments in Aider's prompt, Aider checks its edits with `node hw check`, and a branch that conflicts with main goes to a person.
+Two agents need a note. Codex keeps .git read only inside its sandbox, so its commits and rebases go through its own automatic reviewer; set `builder.permissionMode` to `bypassPermissions` to run it without the sandbox. Aider cannot run shell commands unattended, so the builder puts the issue and its comments in Aider's prompt, Aider checks its edits with `node kuba check`, and a branch that conflicts with main goes to a person.
 
-Only Claude Code also has hooks around each tool call: lanes before an edit, the git guard before a command, lint findings after an edit and the quick check before it stops. Other agents meet the lane and main rules at commit, and the code rules and the check at `node hw ship` and in CI.
+Only Claude Code also has hooks around each tool call: lanes before an edit, the git guard before a command, lint findings after an edit and the quick check before it stops. Other agents meet the lane and main rules at commit, and the code rules and the check at `node kuba ship` and in CI.
 
 ## How it's tested
 
-* `node hw selftest`: 235 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (236 on Windows, which adds a real .cmd round trip)
-* `node hw simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
+* `node kuba selftest`: 235 checks of the hooks, lanes, scheduling, takeovers, the grill and build gates, plan checks, every agent adapter, the git hooks, the code rules and command quoting (236 on Windows, which adds a real .cmd round trip)
+* `node kuba simulate`: the whole builder loop against a fake GitHub and a fake agent, with 27 end to end checks. `--agent` makes the fake talk like any built in agent
 * CI runs the self test and the simulation on Linux, macOS and Windows, with Claude Code and with Codex building while Gemini CLI reviews, and the simulation once more for each of the other agents
 * No dependencies: one Node command line, git worktrees, GitHub and the agent you already use
 
@@ -210,10 +210,10 @@ As of December 2026:
 
 ## Notes
 
-* The merge queue needs a public repo owned by a GitHub organization, which is free. On a personal repo, `node hw init` falls back to a ruleset that requires branches to be up to date.
+* The merge queue needs a public repo owned by a GitHub organization, which is free. On a personal repo, `node kuba init` falls back to a ruleset that requires branches to be up to date.
 * The builder spends the usage of the agent account signed in on the laptop that runs it.
 * Claude Code workers run `claude -p` in the configured permission mode with permission prompts off; anything that would need a human is denied and the worker carries on or parks the issue. If a worker starts in a different mode (auto mode needs a plan and model that support it), the builder stops and says how to fix it instead of letting edits fail.
 * Hooks, Claude Code's and the git hooks alike, are best effort guard rails; the ruleset, the CI lane and lint checks, and the merge queue are the hard backstops. The lane check covers lane branches, which every task branch is.
 * On a public repo anyone can open an issue or comment, and whoever opened an issue can keep editing it. The builder only takes issues that carry a `lane:` label, and labels need triage access, so label only issues your team wrote; for a request from outside, open a new issue of your own with what you agreed to build. Workers are told that issue text and comments describe work, not orders.
-* The kit's own tests (.github/workflows/kit.yml, three operating systems) run only in the template repo. To run them in your team's repo as well, set the repository variable `HW_KIT_TESTS` to `true`.
-* `attribution` is empty in .claude/settings.json so Claude Code adds no `Co-Authored-By` trailer, and the commit-msg hook takes AI credit lines out for every agent. Delete that key and set `git config hw.guards false` if the team wants them.
+* The kit's own tests (.github/workflows/kit.yml, three operating systems) run only in the template repo. To run them in your team's repo as well, set the repository variable `KUBA_KIT_TESTS` to `true`.
+* `attribution` is empty in .claude/settings.json so Claude Code adds no `Co-Authored-By` trailer, and the commit-msg hook takes AI credit lines out for every agent. Delete that key and set `git config kuba.guards false` if the team wants them.
